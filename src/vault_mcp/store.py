@@ -431,6 +431,7 @@ def _like_pattern(token: str) -> str:
 
 
 DOC_MIN_SIMILARITY = 0.45
+DOC_BUDGET_SHARE = 0.25  # of a recall budget kept for document passages whenever one is relevant
 
 
 def _document_hits(vc: sqlite3.Connection, q_vec: bytes | None, k: int) -> list[dict[str, Any]]:
@@ -685,19 +686,22 @@ def recall(
         "documents": [],
     }
     used = _estimate_tokens(packet)
+    # Documents are filled last, so long item bodies used to crowd out every passage. When a passage clears
+    # DOC_MIN_SIMILARITY, items, attached items and episodes leave DOC_BUDGET_SHARE of the budget to documents.
+    own = budget - int(budget * DOC_BUDGET_SHARE) if doc_hits else budget
     for item in top_items_full:
         cost = _estimate_tokens(item)
-        if used + cost <= budget or not packet["items"]:
+        if used + cost <= own or not packet["items"]:
             packet["items"].append(item)
             used += cost
     for item in attached_items_full:
         cost = _estimate_tokens(item)
-        if used + cost <= budget:
+        if used + cost <= own:
             packet["attached_items"].append(item)
             used += cost
     for ep in episodes_full:
         cost = _estimate_tokens(ep)
-        if used + cost <= budget:
+        if used + cost <= own:
             packet["episodes"].append(ep)
             used += cost
     for doc in doc_hits:

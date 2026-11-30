@@ -513,6 +513,30 @@ async def test_documents_index_read_recall_and_signed_links(env, tmp_path: Path,
     assert (await call("sql", query="SELECT count(*) AS n FROM vec.doc_chunks"))["rows"] == [{"n": 0}]
 
 
+async def test_recall_keeps_room_for_documents_beside_long_items(env, monkeypatch) -> None:
+    _, _, vec_path = env
+    (config.DOCS_ROOT / "Paperless").mkdir(parents=True)
+    (config.DOCS_ROOT / "Paperless" / "bkk-firmus.md").write_text(
+        "# BKK firmus membership\n\nStudent health insurance with BKK firmus from 1 November 2024.")
+    assert documents.sync(vec_path) == 1
+    for i in range(5):  # relevant pages of about 600 tokens each
+        body = "Student health insurance notes. " + " ".join(f"insurance-detail-{i}-{n}" for n in range(100))
+        await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES (?, 'concept', ?, ?)",
+                   params=[f"insurance-{i}", f"Student health insurance {i}", body])
+    query = "student health insurance BKK firmus"
+
+    monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 1.01)  # no relevant passage: items get the whole budget
+    alone = await call("recall", query=query, budget=2400)
+    assert not alone["documents"] and len(alone["items"]) >= 2
+    full = alone["approx_tokens"]  # a budget the items fill exactly, leaving nothing over for a passage
+
+    monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 0.05)  # hashed test embeddings score lower than Harrier
+    pkt = await call("recall", query=query, budget=full)
+    assert pkt["items"], "items still come first"
+    assert [d["path"] for d in pkt["documents"]] == ["Paperless/bkk-firmus.md"]
+    assert pkt["approx_tokens"] <= full
+
+
 async def test_blob_links_and_verify(env) -> None:
     root, _, _ = env
     put = uploads.store_bytes(b"%PDF-1.4 fake", "x.pdf")
