@@ -430,8 +430,22 @@ def _like_pattern(token: str) -> str:
     return f"%{escaped}%"
 
 
-DOC_MIN_SIMILARITY = 0.45
+# Harrier scores on the live vault (2026-11-30): passages of the document a query is about 0.51-0.70, the best
+# passage for queries no document answers 0.38-0.50.
+DOC_MIN_SIMILARITY = 0.5
 DOC_BUDGET_SHARE = 0.25  # of a recall budget kept for document passages whenever one is relevant
+DOC_MIN_PASSAGE = 200  # characters: a passage cut shorter than this to fit the budget is dropped instead
+
+
+def _fit_passage(doc: dict[str, Any], room: int) -> dict[str, Any] | None:
+    """The hit with its passage cut to fit `room` tokens (`clipped`), or None if not even DOC_MIN_PASSAGE fits."""
+    text = doc["text"]
+    while len(text) > DOC_MIN_PASSAGE:
+        text = text[: max(DOC_MIN_PASSAGE, int(len(text) * 0.8))]
+        cut = {**doc, "text": text.rstrip() + " …", "clipped": True}
+        if _estimate_tokens(cut) <= room:
+            return cut
+    return None
 
 
 def _document_hits(vc: sqlite3.Connection, q_vec: bytes | None, k: int) -> list[dict[str, Any]]:
@@ -706,8 +720,12 @@ def recall(
             used += cost
     for doc in doc_hits:
         cost = _estimate_tokens(doc)
-        if used + cost <= budget:
-            packet["documents"].append(doc)
-            used += cost
+        if used + cost > budget:  # a long first item can take the reserve; a shorter passage still points the way
+            doc = _fit_passage(doc, budget - used)
+            if doc is None:
+                continue
+            cost = _estimate_tokens(doc)
+        packet["documents"].append(doc)
+        used += cost
     packet["approx_tokens"] = used
     return packet

@@ -537,6 +537,29 @@ async def test_recall_keeps_room_for_documents_beside_long_items(env, monkeypatc
     assert pkt["approx_tokens"] <= full
 
 
+async def test_recall_clips_a_passage_after_a_long_first_item(env, monkeypatch) -> None:
+    _, _, vec_path = env
+    (config.DOCS_ROOT / "Paperless").mkdir(parents=True)
+    passage = " ".join(f"Contabo VPS invoice line {n}." for n in range(55))  # about 1,500 characters
+    (config.DOCS_ROOT / "Paperless" / "contabo.md").write_text(passage)
+    assert documents.sync(vec_path) == 1
+    body = "Contabo VPS invoices and costs. " + " ".join(f"cost-{n}" for n in range(300))
+    await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES ('contabo', 'concept', 'Contabo VPS', ?)",
+               params=[body])
+    monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 0.05)  # hashed test embeddings score lower than Harrier
+    query = "Contabo VPS invoice"
+
+    big = await call("recall", query=query, budget=8000)
+    assert [d.get("clipped") for d in big["documents"]] == [None]  # room enough: the whole passage
+
+    item_cost = store._estimate_tokens(big["items"][0])
+    tight = await call("recall", query=query, budget=item_cost + 250)
+    assert [i["id"] for i in tight["items"]][:1] == ["contabo"]  # the first item always comes, over the reserve
+    doc = tight["documents"][0]
+    assert doc["clipped"] and doc["text"].endswith(" …") and len(doc["text"]) < len(passage)
+    assert tight["approx_tokens"] <= item_cost + 250
+
+
 async def test_blob_links_and_verify(env) -> None:
     root, _, _ = env
     put = uploads.store_bytes(b"%PDF-1.4 fake", "x.pdf")
