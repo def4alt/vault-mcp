@@ -15,7 +15,8 @@ Two SQLite databases (WAL mode, `STRICT` tables):
   - `loops` hold everything waiting on someone or on a date (reminder, commitment, waiting_on, deadline,
     open_question, standing_rule), with a counterparty, `due_at` and `remind_at`.
   - `links` are typed edges (an acyclic `requires` DAG is enforced), `identities` map sender addresses to people
-    and trust, `agent_notes` and `outbox` belong to the always-on agent, `cursors` mark job progress.
+    and trust, `agent_notes`, `outbox` and `proposals` (what it prepared and carries out once approved) belong to
+    the always-on agent, `cursors` mark job progress.
   - Deterministic views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, `v_active_items`,
     `v_unconsolidated_episodes`, `v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`,
     `v_study_next`. Extra views in `$VAULT_ROOT/usr/views/*.sql` are loaded over them.
@@ -39,8 +40,8 @@ Two SQLite databases (WAL mode, `STRICT` tables):
   takes a column from statement N's first row.
 - `sql(query, params?, limit=100, cursor?)`: one parameterized SQL statement against `vault.db` (and read-only
   `vec.*` with `embed(text)` / `cosine(a, b)`) under a SQLite authorizer and timeout.
-- `wake(advance=false)`: for the always-on agent: episodes other writers recorded since its cursor and loops that
-  are due, with its notes, standing rules and recent outbox; `advance` moves the cursor and marks loops as raised.
+- `wake(advance=false)`: for the always-on agent: episodes other writers recorded since its cursor, loops that
+  are due and proposals Andrii approved, with its notes, standing rules and recent outbox; `advance` moves the cursor and marks loops as raised.
 - `file(action, path?, content?, content_base64?, name?, url?, offset=0, limit=20000)`: path-jailed file access
   inside `$VAULT_ROOT` (`read`, `write`, `delete`) and the ways a file comes in: `upload_link` (signed PUT URL +
   `curl -T` command), `fetch` (the server downloads a public URL), `put_blob` (small inline base64). All three file

@@ -39,7 +39,10 @@ INSTRUCTIONS = (
     "waiting_on, deadline, open_question, standing_rule; status: open, done, dropped), "
     "`episodes(id, at, kind, source, actor, trust, context, detail, confidence, uri)` (append-only), "
     "`episode_items(episode_id, item_id, role)`, `identities(address, item_id, trust, note)`, "
-    "`agent_notes(name, body, updated_at)`, `outbox(id, at, title, body, loop_id, dedup_key)` and "
+    "`agent_notes(name, body, updated_at)`, `outbox(id, at, title, body, loop_id, dedup_key)`, "
+    "`proposals(id, title, summary, prepared, execute, status, loop_id, episode_id, answer, result, created_at, "
+    "decided_at, closed_at)` (what the always-on agent prepared and will carry out once Andrii approves; status: "
+    "proposed, approved, executing, done, failed, rejected) and "
     "`cursors(name, pos, updated_at)`. "
     "Built-in views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, "
     "`v_active_items`, `v_unconsolidated_episodes`, "
@@ -55,7 +58,8 @@ INSTRUCTIONS = (
     "open loops, the page, links, earlier episodes. Read items through this.\n"
     "- `tx(statements)`: several SQL statements as one transaction; `\"$N.col\"` as a parameter takes a column "
     "from statement N's first row.\n"
-    "- `wake(advance=false)`: what arrived and what is due since the always-on agent last looked.\n"
+    "- `wake(advance=false)`: what arrived, what is due and what Andrii approved since the always-on agent last "
+    "looked.\n"
     "- `recall(query, budget=1800, limit=6)`: retrieve working memory (semantic vector hits, exact/opaque matches, "
     "1-hop attached neighbors, open loops, relevant episodes, and matching document passages) within a token budget. "
     "An item with `newer_episodes` has a page older than the ledger: read it with `lens`.\n"
@@ -136,7 +140,7 @@ async def lens(item_id: str, episodes: int = 20) -> dict[str, Any]:
 
 @vault.tool(annotations=_annotations("What arrived and what is due", read_only=False))
 async def wake(advance: bool = False) -> dict[str, Any]:
-    """New episodes since the always-on agent's cursor and loops that are due. advance=true moves the cursor."""
+    """New episodes since the always-on agent's cursor, due loops, approved proposals. advance=true moves on."""
     return await anyio.to_thread.run_sync(lambda: store.wake(config.DB_PATH, advance=advance))
 
 

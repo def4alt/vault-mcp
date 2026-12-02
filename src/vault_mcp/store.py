@@ -837,18 +837,22 @@ def lens(db_path: Path | str | None, item_id: str, episodes: int = 20) -> dict[s
 
 
 def wake(db_path: Path | str | None, *, advance: bool = False) -> dict[str, Any]:
-    """What the always-on agent should look at now. `pending` is false when nothing arrived and nothing is due.
+    """What the always-on agent should look at now. `pending` is false when nothing arrived, nothing is due and
+    nothing was approved.
 
-    With `advance`, the cursor moves past the episodes returned and the due loops are marked as raised, so the
-    next call does not return them again.
+    With `advance`, the cursor moves past the episodes returned, the due loops are marked as raised and approved
+    proposals become `executing`, so the next call does not return them again.
     """
     target = Path(db_path) if db_path is not None else config.DB_PATH
     with contextlib.closing(connect(target)) as conn:
         new = [dict(r) for r in conn.execute("SELECT * FROM v_wake_episodes LIMIT 200").fetchall()]
         due = [dict(r) for r in conn.execute("SELECT * FROM v_wake_loops").fetchall()]
-        out: dict[str, Any] = {"pending": bool(new or due), "new_episodes": new, "due_loops": due}
+        approved = [dict(r) for r in conn.execute(
+            "SELECT * FROM proposals WHERE status = 'approved' ORDER BY id").fetchall()]
+        out: dict[str, Any] = {"pending": bool(new or due or approved), "new_episodes": new, "due_loops": due,
+                               "approved_proposals": approved}
         if not advance or not out["pending"]:
-            out["counts"] = {"new_episodes": len(new), "due_loops": len(due)}
+            out["counts"] = {"new_episodes": len(new), "due_loops": len(due), "approved_proposals": len(approved)}
             if not out["pending"]:
                 return out
         notes = conn.execute("SELECT body, updated_at FROM agent_notes WHERE name = 'now'").fetchone()
@@ -860,6 +864,8 @@ def wake(db_path: Path | str | None, *, advance: bool = False) -> dict[str, Any]
         out["recently_told"] = [dict(r) for r in conn.execute(
             "SELECT at, title, body, loop_id FROM outbox WHERE at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') "
             "ORDER BY id DESC LIMIT 15").fetchall()]
+        out["awaiting_his_answer"] = [dict(r) for r in conn.execute(
+            "SELECT id, title, summary, created_at FROM proposals WHERE status = 'proposed' ORDER BY id").fetchall()]
         out["now"] = conn.execute(f"SELECT {NOW_SQL}").fetchone()[0]
         if advance:
             conn.execute("BEGIN IMMEDIATE")
@@ -872,6 +878,8 @@ def wake(db_path: Path | str | None, *, advance: bool = False) -> dict[str, Any]
                 conn.execute(
                     f"UPDATE loops SET last_raised_at = {NOW_SQL}, raise_count = raise_count + 1 WHERE id = ?",
                     (loop["id"],))
+            for prop in approved:
+                conn.execute("UPDATE proposals SET status = 'executing' WHERE id = ?", (prop["id"],))
             conn.execute("COMMIT")
     return out
 

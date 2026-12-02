@@ -118,8 +118,8 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
         assert tables == {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
-                          "item_revisions", "agent_notes", "outbox"}
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+                          "item_revisions", "agent_notes", "outbox", "proposals"}
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
@@ -128,6 +128,8 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
             "trg_episodes_append_only_upd",
             "trg_loops_closed",
             "trg_items_revision",
+            "trg_proposals_decided",
+            "trg_proposals_closed",
         }
 
     with contextlib.closing(store.connect(vec_path)) as vconn:
@@ -138,12 +140,12 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "003-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "004-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 3
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 3
+        assert ver == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 4
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
@@ -683,13 +685,25 @@ async def test_ledger_observe_lens_wake_and_tx(env) -> None:
 
     # wake: pending until advanced, then quiet; the agent's own episodes do not wake it
     peek = await call("wake")
-    assert peek["pending"] and peek["counts"] == {"new_episodes": 3, "due_loops": 1}
+    assert peek["pending"] and peek["counts"] == {"new_episodes": 3, "due_loops": 1, "approved_proposals": 0}
     packet = await call("wake", advance=True)
     assert [e["id"] for e in packet["new_episodes"]] == [mine["episode_id"], known["episode_id"], cold["episode_id"]]
     assert [loop["id"] for loop in packet["due_loops"]] == [loop_id] and packet["notes"] == ""
     assert packet["recently_told"][0]["title"] == "Addendum due"
     await call("observe", detail="Told Andrii about the addendum.", source="collaborator", items=["flat"])
     assert (await call("wake"))["pending"] is False
+
+    # a proposal wakes the agent only once Andrii approved it, and only once
+    await call("sql", query="INSERT INTO proposals(title, execute) VALUES ('Send the addendum', 'Send draft 12')")
+    assert (await call("wake"))["pending"] is False
+    await call("sql", query="UPDATE proposals SET status = 'approved', answer = 'go' WHERE id = 1")
+    packet = await call("wake", advance=True)
+    assert [(p["id"], p["answer"]) for p in packet["approved_proposals"]] == [(1, "go")]
+    assert (await call("wake"))["pending"] is False
+    await call("sql", query="UPDATE proposals SET status = 'done', result = 'sent' WHERE id = 1")
+    with contextlib.closing(store.connect(db_path)) as conn:
+        row = conn.execute("SELECT decided_at, closed_at FROM proposals").fetchone()
+        assert row["decided_at"] is not None and row["closed_at"] is not None
     await call("sql", query="UPDATE loops SET status = 'done' WHERE id = ?", params=[loop_id])
     with contextlib.closing(store.connect(db_path)) as conn:
         assert conn.execute("SELECT closed_at FROM loops WHERE id = ?", (loop_id,)).fetchone()[0] is not None
@@ -711,7 +725,7 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
                      "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
         conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
                      "VALUES ('event', 'thesis', 'Old', 'dismissed')")
-        assert store.apply_migrations(conn) == 2
+        assert store.apply_migrations(conn) == 3
         rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
         assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
                         ("open_question", "Open question: print or digital?", "thesis", None, "done"),
