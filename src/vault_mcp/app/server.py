@@ -28,22 +28,38 @@ log = logging.getLogger("vault-server")
 
 INSTRUCTIONS = (
     "Andrii's personal knowledge vault on zorya. "
-    "The database (`vault.db`) has 6 canonical tables: "
+    "The record is an append-only ledger of episodes (what was observed, by whom, how far that source can be "
+    "trusted); item pages are summaries and can be older than the ledger. "
+    "The database (`vault.db`) has these tables: "
     "`items(id, kind, title, body, status, props, created_at, updated_at)`, "
     "`links(src, rel, dst, weight, status, note, updated_at)`, "
-    "`cues(id, trigger_kind, item_id, on_item_id, due_at, action, status, created_at)`, "
-    "`episodes(id, at, kind, source, context, detail, confidence, uri)`, "
-    "`episode_items(episode_id, item_id, role)`, and "
+    "`items(..., compiled_through)` (the last episode id its page takes into account; every page change is kept "
+    "in `item_revisions`), "
+    "`loops(id, kind, text, item_id, counterparty_id, due_at, remind_at, status, episode_id, last_raised_at, "
+    "raise_count, created_at, closed_at)` (everything waiting on someone or on a date; kind: reminder, commitment, "
+    "waiting_on, deadline, open_question, standing_rule; status: open, done, dropped), "
+    "`episodes(id, at, kind, source, actor, trust, context, detail, confidence, uri)` (append-only), "
+    "`episode_items(episode_id, item_id, role)`, `identities(address, item_id, trust, note)`, "
+    "`agent_notes(name, body, updated_at)`, `outbox(id, at, title, body, loop_id, dedup_key)` and "
     "`cursors(name, pos, updated_at)`. "
-    "Built-in views: `v_active_items`, `v_due_cues`, `v_unconsolidated_episodes`, "
+    "Built-in views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, "
+    "`v_active_items`, `v_unconsolidated_episodes`, "
     "`v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`, `v_study_next`. "
     "Vector tables in the rebuildable vector database are attached read-only as `vec` "
     "(`vec.items_vec`, `vec.episodes_vec`, and the documents index `vec.documents(path, folder, name, media, "
     "mime, size, sha256, chunks)` + `vec.doc_chunks(path, chunk, text, embedding)`) "
     "with SQL functions `embed(text)` and `cosine(a, b)`.\n\n"
     "Tools:\n"
+    "- `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?)`: append one episode bound "
+    "to its items; trust is stamped from the sender. This is the write that must always happen.\n"
+    "- `lens(item_id)`: an item as it stands now: episodes newer than its page first (they override the page), "
+    "open loops, the page, links, earlier episodes. Read items through this.\n"
+    "- `tx(statements)`: several SQL statements as one transaction; `\"$N.col\"` as a parameter takes a column "
+    "from statement N's first row.\n"
+    "- `wake(advance=false)`: what arrived and what is due since the always-on agent last looked.\n"
     "- `recall(query, budget=1800, limit=6)`: retrieve working memory (semantic vector hits, exact/opaque matches, "
-    "1-hop attached neighbors, armed cues, relevant episodes, and matching document passages) within a token budget.\n"
+    "1-hop attached neighbors, open loops, relevant episodes, and matching document passages) within a token budget. "
+    "An item with `newer_episodes` has a page older than the ledger: read it with `lens`.\n"
     "- `sql(query, params?, limit=100, cursor?)`: run one parameterized SQL read or write statement; "
     "mutating statements delta-sync vector embeddings automatically.\n"
     "- `file(action, ...)`: files under `$VAULT_ROOT`: `read` (a stored blob returns a signed download `url`), "
@@ -85,9 +101,57 @@ async def sql(
     )
 
 
+@vault.tool(annotations=_annotations("Record an observation", read_only=False))
+async def observe(
+    detail: str,
+    context: str = "",
+    source: str = "assistant",
+    kind: str = "note",
+    actor: str | None = None,
+    address: str | None = None,
+    items: list[str] | dict[str, str] | None = None,
+    at: str | None = None,
+    uri: str | None = None,
+    confidence: str | None = None,
+) -> dict[str, Any]:
+    """Append one episode to the ledger: what was said or happened, with the exact values.
+
+    source: where it came from (user, assistant, session, calendar, email, whatsapp, telegram, web, ...).
+    actor: who said it. address: the sender's email address, phone number or chat id when it came from outside;
+    trust (user, known, unverified) is stamped from it. items: ids it concerns, or {id: role}. Unknown ids are
+    reported, and the episode is kept either way.
+    """
+    return await anyio.to_thread.run_sync(
+        lambda: store.observe(
+            config.DB_PATH, detail, context=context, source=source, kind=kind, actor=actor, address=address,
+            items=items, at=at, uri=uri, confidence=confidence, vec_db_path=config.vec_db_path(),
+        )
+    )
+
+
+@vault.tool(annotations=_annotations("Read an item through the lens", read_only=True))
+async def lens(item_id: str, episodes: int = 20) -> dict[str, Any]:
+    """An item as it stands now: episodes newer than its page (they override it), open loops, page, links."""
+    return await anyio.to_thread.run_sync(lambda: store.lens(config.DB_PATH, item_id, episodes=episodes))
+
+
+@vault.tool(annotations=_annotations("What arrived and what is due", read_only=False))
+async def wake(advance: bool = False) -> dict[str, Any]:
+    """New episodes since the always-on agent's cursor and loops that are due. advance=true moves the cursor."""
+    return await anyio.to_thread.run_sync(lambda: store.wake(config.DB_PATH, advance=advance))
+
+
+@vault.tool(annotations=_annotations("Run SQL statements as one transaction", read_only=False, destructive=True))
+async def tx(statements: list[dict[str, Any] | str]) -> dict[str, Any]:
+    """Several SQL statements, all or nothing. Each is a string or {"query", "params"}; "$N.col" reuses a result."""
+    return await anyio.to_thread.run_sync(
+        lambda: store.run_tx(config.DB_PATH, statements, vec_db_path=config.vec_db_path())
+    )
+
+
 @vault.tool(annotations=_annotations("Retrieve Working Memory Packet", read_only=True))
 async def recall(query: str, budget: int = 1800, limit: int = 6) -> dict[str, Any]:
-    """Retrieve relevant items, 1-hop context links, armed cues, and recent episodes within token budget."""
+    """Retrieve relevant items, 1-hop context links, open loops, and recent episodes within token budget."""
     return await anyio.to_thread.run_sync(
         lambda: store.recall(
             config.DB_PATH,

@@ -117,13 +117,17 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
         tables = {
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
-        assert tables == {"items", "links", "cues", "episodes", "episode_items", "cursors"}
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert tables == {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
+                          "item_revisions", "agent_notes", "outbox"}
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
-        assert {r["tbl_name"] for r in triggers} == {"links"}
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
             "trg_links_requires_no_cycle_upd",
+            "trg_episodes_append_only_del",
+            "trg_episodes_append_only_upd",
+            "trg_loops_closed",
+            "trg_items_revision",
         }
 
     with contextlib.closing(store.connect(vec_path)) as vconn:
@@ -134,12 +138,12 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "002-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "003-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 2
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 2
+        assert ver == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 3
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
@@ -224,11 +228,11 @@ def test_tutor_views_and_memory_views_with_cooccurrence_window(env) -> None:
         assert "c_blocked" not in next_ids
 
         conn.execute(
-            "INSERT INTO cues(trigger_kind, item_id, due_at, action) VALUES ('time', 'alex', ?, 'Sync now')",
+            "INSERT INTO loops(item_id, due_at, text) VALUES ('alex', ?, 'Sync now')",
             (_iso_days_ago(0.1),),
         )
         conn.execute(
-            "INSERT INTO cues(trigger_kind, item_id, due_at, action) VALUES ('time', 'alex', ?, 'Future cue')",
+            "INSERT INTO loops(item_id, due_at, text) VALUES ('alex', ?, 'Future loop')",
             (_iso_days_ago(-3.0),),
         )
         ep1 = _insert_episode(conn, "note", _iso_days_ago(0.2), [("alex", "person"), ("homography", "about")])
@@ -237,8 +241,9 @@ def test_tutor_views_and_memory_views_with_cooccurrence_window(env) -> None:
         conn.execute("INSERT INTO cursors(name, pos) VALUES ('sleep:nrem', ?)", (str(ep1),))
         conn.execute("INSERT INTO cursors(name, pos) VALUES ('sleep:shy', ?)", (str(ep1),))
 
-        due = [r["action"] for r in conn.execute("SELECT action FROM v_due_cues").fetchall()]
+        due = [r["text"] for r in conn.execute("SELECT text FROM v_wake_loops").fetchall()]
         assert due == ["Sync now"]
+        assert [r["text"] for r in conn.execute("SELECT text FROM v_open_loops")] == ["Sync now", "Future loop"]
         uncons = [r["id"] for r in conn.execute("SELECT id FROM v_unconsolidated_episodes").fetchall()]
         assert uncons == [ep2]
         co = conn.execute("SELECT item_a, item_b, co_count FROM v_cooccurrence").fetchone()
@@ -392,8 +397,8 @@ async def test_recall_and_resources_over_fastmcp(env) -> None:
     await call(
         "sql",
         query=(
-            "INSERT INTO cues(trigger_kind, on_item_id, action) "
-            "VALUES ('event', 'homography', 'Check Hartley normalization first')"
+            "INSERT INTO loops(kind, item_id, text) "
+            "VALUES ('open_question', 'homography', 'Check Hartley normalization first')"
         ),
     )
     ep_ret = await call(
@@ -413,7 +418,7 @@ async def test_recall_and_resources_over_fastmcp(env) -> None:
     opaque = await call("recall", query="ERR_DLT_491 pixel coords", budget=1800, limit=4)
     assert opaque["items"][0]["id"] == "homography"
     assert opaque["items"][0]["score"]["opaque"] > 0.0
-    assert len(opaque["cues_fired"]) == 1
+    assert [loop["text"] for loop in opaque["open_loops"]] == ["Check Hartley normalization first"]
 
     ep_pkt = await call("recall", query="telemetry freeze landing flare", budget=1800, limit=1)
     assert [e["id"] for e in ep_pkt["episodes"]] == [ep_id]
@@ -471,7 +476,7 @@ async def test_auth_keys_gatekeeper_and_live_http(server: str, monkeypatch: pyte
     transport = StreamableHttpTransport(f"{server}/mcp", headers={"Authorization": "Bearer opencode-key"})
     async with Client(transport) as client:
         tools = {t.name for t in await client.list_tools()}
-        assert tools == {"sql", "recall", "file", "document"}
+        assert tools == {"sql", "tx", "observe", "lens", "wake", "recall", "file", "document"}
         res = await client.call_tool("sql", {"query": "SELECT 1 AS ok"})
         data = res.structured_content or res.data
         assert data["rows"] == [{"ok": 1}]
@@ -619,3 +624,98 @@ async def test_fetch_refuses_private_addresses(env) -> None:
     for url in ("http://127.0.0.1:8000/healthz", "http://localhost/x", "file:///etc/passwd", "http://10.0.0.1/a"):
         with pytest.raises(ToolError):
             await call("file", action="fetch", url=url)
+
+
+@pytest.mark.anyio
+async def test_ledger_observe_lens_wake_and_tx(env) -> None:
+    _, db_path, _ = env
+    with contextlib.closing(store.connect(db_path)) as conn:
+        _insert_item(conn, "flat", "project", body="Rent: 780 EUR.")
+        _insert_item(conn, "landlord", "person")
+        conn.execute("INSERT INTO identities(address, item_id) VALUES ('brenner@example.org', 'landlord')")
+
+    # trust is stamped from the sender, never chosen by the writer
+    mine = await call("observe", detail="I want the hallway painted white.", source="user", items=["flat"])
+    known = await call("observe", detail="Rent goes up to 825 EUR from September.", source="email", actor="Brenner",
+                       address="Brenner@Example.org", items={"flat": "about", "landlord": "person", "nope": "about"})
+    cold = await call("observe", detail="Rent in this building is 600 EUR.", source="email", actor="ImmoRadar",
+                      address="news@immoradar.example", items=["flat"])
+    assert (mine["trust"], known["trust"], cold["trust"]) == ("user", "known", "unverified")
+    assert known["bound"] == ["flat", "landlord"] and known["unknown_items"] == ["nope"]
+
+    # the lens shows everything newer than the page first
+    view = await call("lens", item_id="flat")
+    assert [e["id"] for e in view["newer_episodes"]] == [mine["episode_id"], known["episode_id"], cold["episode_id"]]
+    assert "1 of them are unverified" in view["note"] and view["page"] == "Rent: 780 EUR."
+    pkt = await call("recall", query="flat rent", budget=1800, limit=2)
+    assert next(it for it in pkt["items"] if it["id"] == "flat")["newer_episodes"] == 3
+
+    # the ledger cannot be edited or deleted; trust can be promoted
+    with pytest.raises(ToolError, match="append-only"):
+        await call("sql", query="UPDATE episodes SET detail = 'x' WHERE id = ?", params=[cold["episode_id"]])
+    with pytest.raises(ToolError, match="append-only"):
+        await call("sql", query="DELETE FROM episodes WHERE id = ?", params=[cold["episode_id"]])
+    await call("sql", query="UPDATE episodes SET trust = 'known' WHERE id = ?", params=[cold["episode_id"]])
+
+    # a whole-page write keeps the old page and brings the page up to the ledger
+    await call("sql", query="UPDATE items SET body = 'Rent: 825 EUR since September.' WHERE id = 'flat'")
+    view = await call("lens", item_id="flat")
+    assert view["newer_episodes"] == [] and view["earlier_versions"] == 1
+    assert view["page_compiled_through"] == cold["episode_id"] and len(view["earlier_episodes"]) == 3
+    with contextlib.closing(store.connect(db_path)) as conn:
+        assert conn.execute("SELECT body FROM item_revisions WHERE item_id = 'flat'").fetchone()[0] == "Rent: 780 EUR."
+
+    # tx: all or nothing, and a later statement can use an earlier result
+    done = await call("tx", statements=[
+        {"query": "INSERT INTO loops(kind, text, item_id, counterparty_id, due_at) VALUES "
+                  "('commitment', 'Send Brenner the signed addendum', 'flat', 'landlord', ?) RETURNING id",
+         "params": [_iso_days_ago(0.01)]},
+        {"query": "INSERT INTO outbox(title, loop_id, dedup_key) VALUES ('Addendum due', ?, 'addendum')",
+         "params": ["$0.id"]},
+    ])
+    loop_id = done["results"][0]["rows"][0]["id"]
+    with pytest.raises(ToolError, match="statement 1"):
+        await call("tx", statements=["INSERT INTO agent_notes(name, body) VALUES ('now', 'draft')",
+                                     "INSERT INTO outbox(title, dedup_key) VALUES ('again', 'addendum')"])
+    with contextlib.closing(store.connect(db_path)) as conn:
+        assert conn.execute("SELECT count(*) FROM agent_notes").fetchone()[0] == 0
+        assert conn.execute("SELECT loop_id FROM outbox").fetchone()[0] == loop_id
+
+    # wake: pending until advanced, then quiet; the agent's own episodes do not wake it
+    peek = await call("wake")
+    assert peek["pending"] and peek["counts"] == {"new_episodes": 3, "due_loops": 1}
+    packet = await call("wake", advance=True)
+    assert [e["id"] for e in packet["new_episodes"]] == [mine["episode_id"], known["episode_id"], cold["episode_id"]]
+    assert [loop["id"] for loop in packet["due_loops"]] == [loop_id] and packet["notes"] == ""
+    assert packet["recently_told"][0]["title"] == "Addendum due"
+    await call("observe", detail="Told Andrii about the addendum.", source="collaborator", items=["flat"])
+    assert (await call("wake"))["pending"] is False
+    await call("sql", query="UPDATE loops SET status = 'done' WHERE id = ?", params=[loop_id])
+    with contextlib.closing(store.connect(db_path)) as conn:
+        assert conn.execute("SELECT closed_at FROM loops WHERE id = ?", (loop_id,)).fetchone()[0] is not None
+
+
+def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
+    db_path = tmp_path / "old.db"
+    first = tmp_path / "m1"
+    first.mkdir()
+    shutil.copy(store.MIGRATIONS_DIR / "001-initial.sql", first)
+    with contextlib.closing(store.connect(db_path)) as conn:
+        assert store.apply_migrations(conn, migrations_dir=first) == 1
+        _insert_item(conn, "thesis", "project")
+        ep = _insert_episode(conn, "note", _iso_days_ago(2), [("thesis", "about")], source="email", detail="x")
+        conn.execute("INSERT INTO cursors(name, pos) VALUES ('sleep:nrem', ?)", (str(ep),))
+        conn.execute("INSERT INTO cues(trigger_kind, item_id, due_at, action) "
+                     "VALUES ('time', 'thesis', '2027-01-05', 'Send draft')")
+        conn.execute("INSERT INTO cues(trigger_kind, item_id, on_item_id, action, status) "
+                     "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
+        conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
+                     "VALUES ('event', 'thesis', 'Old', 'dismissed')")
+        assert store.apply_migrations(conn) == 2
+        rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
+        assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
+                        ("open_question", "Open question: print or digital?", "thesis", None, "done"),
+                        ("reminder", "Old", "thesis", None, "dropped")]
+        assert conn.execute("SELECT trust FROM episodes").fetchone()[0] == "known"
+        assert conn.execute("SELECT compiled_through FROM items").fetchone()[0] == ep
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cues'").fetchone() is None

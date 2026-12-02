@@ -1,20 +1,52 @@
 # vault-mcp
 
-SQLite-first personal memory MCP server exposed over Streamable HTTP with four tools: `sql`, `recall`, `file`, and `document`.
+SQLite-first personal memory MCP server over Streamable HTTP. The record is an append-only ledger of episodes,
+each stamped with how far its source can be trusted; items, open loops and links are built on top of it.
 
 ## Storage model
 
 Two SQLite databases (WAL mode, `STRICT` tables):
 
-- **`vault.db`** holds the six canonical tables (`items`, `links`, `cues`, `episodes`, `episode_items`, `cursors`) managed via numbered forward-only migrations (`migrations/001-initial.sql`, tracked by `PRAGMA user_version`), read-only deterministic views (`v_active_items`, `v_due_cues`, `v_unconsolidated_episodes`, `v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`, `v_study_next`), and an acyclic `requires` DAG trigger on `links`.
-- **`vectors.db`** holds rebuildable scalar-quantized `int8` embeddings (`items_vec`, `episodes_vec`) and the documents index (`documents`, `doc_chunks`: extracted passages of every file under `$DOCS_ROOT`, refreshed every `DOCS_SYNC_SECONDS`) with `blake2b` `content_hash` dirty tracking, attached read-only to `sql()` as `vec`. Excluded from canonical database backups and rebuildable anytime with `vault-rebuild-vectors`.
+- **`vault.db`**, managed by numbered forward-only migrations (`sql/migrations/`, tracked by `PRAGMA user_version`):
+  - `episodes` is the ledger: what was observed, when, from which `source`, by which `actor`, with `trust`
+    (`user`, `known`, `unverified`). Triggers refuse edits and deletes; only `trust` and `confidence` can change.
+  - `items` are the things the ledger is about. A body is a page written at some point; `compiled_through` is the
+    last episode it takes into account, and a trigger keeps every earlier page in `item_revisions`.
+  - `loops` hold everything waiting on someone or on a date (reminder, commitment, waiting_on, deadline,
+    open_question, standing_rule), with a counterparty, `due_at` and `remind_at`.
+  - `links` are typed edges (an acyclic `requires` DAG is enforced), `identities` map sender addresses to people
+    and trust, `agent_notes` and `outbox` belong to the always-on agent, `cursors` mark job progress.
+  - Deterministic views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, `v_active_items`,
+    `v_unconsolidated_episodes`, `v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`,
+    `v_study_next`. Extra views in `$VAULT_ROOT/usr/views/*.sql` are loaded over them.
+- **`vectors.db`** holds rebuildable scalar-quantized `int8` embeddings (`items_vec`, `episodes_vec`) and the
+  documents index (`documents`, `doc_chunks`: extracted passages of every file under `$DOCS_ROOT`, refreshed every
+  `DOCS_SYNC_SECONDS`) with `blake2b` `content_hash` dirty tracking, attached read-only to SQL as `vec`. Excluded
+  from canonical backups and rebuildable anytime with `vault-rebuild-vectors`.
 
 ## MCP tools
 
-- `sql(query, params?, limit=100, cursor?)`: run one parameterized SQL statement against `vault.db` (and read `vec.*` with `embed(text)` / `cosine(a, b)` UDFs) under a SQLite authorizer and timeout. Mutating statements delta-sync `vectors.db` automatically.
-- `recall(query, budget=1800, limit=6)`: hybrid `int8` vector KNN across `vec.items_vec` and `vec.episodes_vec`, exact slug/title boost, escaped `LIKE` opaque-code fallback, post-ranking 1-hop `requires`/`contradicts`/`part_of`/`relates` context attachment, armed cues, matching document passages, and token-budget packing.
-- `file(action, path?, content?, content_base64?, name?, url?, offset=0, limit=20000)`: path-jailed file access inside `$VAULT_ROOT` (`read`, `write`, `delete`) and the ways a file comes in: `upload_link` (signed PUT URL + `curl -T` command), `fetch` (the server downloads a public URL), `put_blob` (small inline base64). All three file a content-addressed blob and return its `path`, `sha256`, `mime`, `filename` and download `url`. Writes to `usr/views/*.sql` reload userspace SQL views live. Reading a blob returns a signed download `url`.
-- `document(path, offset=0, limit=20000)`: extracted text of a document under `$DOCS_ROOT` (PDF via `pdftotext`, Office, plain text; cached by content hash in `$CACHE_ROOT/text`) plus a signed download `url`.
+- `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?, confidence?)`: append one episode
+  bound to its items in one transaction. Trust is stamped here from the sender (`identities`, or the source for
+  Andrii's own channels), never chosen by the writer.
+- `lens(item_id, episodes=20)`: an item as it stands now: episodes newer than its page first, open loops, the page,
+  links, earlier episodes.
+- `recall(query, budget=1800, limit=6)`: hybrid `int8` vector KNN across `vec.items_vec` and `vec.episodes_vec`,
+  exact slug/title boost, escaped `LIKE` fallback for opaque codes, 1-hop `requires`/`contradicts`/`part_of`/`relates`
+  context, open loops, matching document passages, packed into a token budget. Items whose page is behind the
+  ledger carry `newer_episodes`.
+- `tx(statements)`: several SQL statements as one transaction under the same authorizer; a parameter `"$N.col"`
+  takes a column from statement N's first row.
+- `sql(query, params?, limit=100, cursor?)`: one parameterized SQL statement against `vault.db` (and read-only
+  `vec.*` with `embed(text)` / `cosine(a, b)`) under a SQLite authorizer and timeout.
+- `wake(advance=false)`: for the always-on agent: episodes other writers recorded since its cursor and loops that
+  are due, with its notes, standing rules and recent outbox; `advance` moves the cursor and marks loops as raised.
+- `file(action, path?, content?, content_base64?, name?, url?, offset=0, limit=20000)`: path-jailed file access
+  inside `$VAULT_ROOT` (`read`, `write`, `delete`) and the ways a file comes in: `upload_link` (signed PUT URL +
+  `curl -T` command), `fetch` (the server downloads a public URL), `put_blob` (small inline base64). All three file
+  a content-addressed blob and return its `path`, `sha256`, `mime`, `filename` and download `url`.
+- `document(path, offset=0, limit=20000)`: extracted text of a document under `$DOCS_ROOT` (PDF via `pdftotext`,
+  Office, plain text; cached by content hash in `$CACHE_ROOT/text`) plus a signed download `url`.
 
 ## Uploads and downloads
 

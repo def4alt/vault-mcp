@@ -620,36 +620,22 @@ def recall(
         neighbor_ids = sorted(iid for iid in attached_ids if iid in item_meta and iid not in top_set)
         attached_items_full = [item_meta[iid] for iid in neighbor_ids]
 
-        due_time_cues = conn.execute("SELECT id, item_id, due_at, action FROM v_due_cues").fetchall()
-        cues_fired = [
-            {
-                "id": c["id"],
-                "trigger_kind": "time",
-                "item_id": c["item_id"],
-                "due_at": c["due_at"],
-                "action": c["action"],
-            }
-            for c in due_time_cues
-        ]
-        cue_targets = top_set | set(neighbor_ids)
-        if cue_targets:
-            ph_cue = ",".join("?" for _ in cue_targets)
-            for c in conn.execute(
-                f"""
-                SELECT id, item_id, on_item_id, action FROM cues
-                WHERE status = 'armed' AND trigger_kind = 'event' AND on_item_id IN ({ph_cue})
-                """,
-                tuple(cue_targets),
+        # Loops that are due, and open loops on anything the query brought up.
+        loop_cols = "id, kind, text, item_id, counterparty, due_at, remind_at, overdue"
+        open_loops = {int(r["id"]): dict(r) for r in conn.execute(f"SELECT {loop_cols} FROM v_wake_loops").fetchall()}
+        loop_targets = top_set | set(neighbor_ids)
+        if loop_targets:
+            ph_loop = ",".join("?" for _ in loop_targets)
+            for r in conn.execute(
+                f"SELECT {loop_cols} FROM v_open_loops WHERE item_id IN ({ph_loop}) OR counterparty_id IN ({ph_loop})",
+                (*tuple(loop_targets), *tuple(loop_targets)),
             ).fetchall():
-                cues_fired.append(
-                    {
-                        "id": c["id"],
-                        "trigger_kind": "event",
-                        "item_id": c["item_id"],
-                        "on_item_id": c["on_item_id"],
-                        "action": c["action"],
-                    }
-                )
+                open_loops.setdefault(int(r["id"]), dict(r))
+        unfolded = {r["item_id"]: int(r["newer_episodes"]) for r in conn.execute(
+            "SELECT item_id, newer_episodes FROM v_unfolded").fetchall()}
+        for it in top_items_full:
+            if unfolded.get(it["id"]):
+                it["newer_episodes"] = unfolded[it["id"]]  # the page is older than the ledger: read lens(id)
 
         episodes_by_id: dict[int, dict[str, Any]] = {}
         ordered_ep_ids: list[int] = []
@@ -692,7 +678,7 @@ def recall(
 
     packet: dict[str, Any] = {
         "query": query_text,
-        "cues_fired": cues_fired,
+        "open_loops": list(open_loops.values()),
         "attached_links": attached_links,
         "items": [],
         "attached_items": [],
@@ -729,3 +715,234 @@ def recall(
         used += cost
     packet["approx_tokens"] = used
     return packet
+
+
+# ---- Ledger: observe, lens, wake, tx ----
+
+# Andrii and his own agents
+FIRST_PARTY_SOURCES = frozenset({"user", "assistant", "session", "calendar", "collaborator", "tutor"})
+NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+
+
+def _stamp_trust(conn: sqlite3.Connection, source: str, address: str | None) -> str:
+    """How far a source can be trusted. Decided here from who sent it, never by the writer.
+
+    Andrii's own channels are `user`; an address in `identities` carries that row's trust; the rest is `unverified`.
+    """
+    if address:
+        row = conn.execute("SELECT trust FROM identities WHERE address = ?", (address.strip().lower(),)).fetchone()
+        if row is not None:
+            return row["trust"]
+        return "unverified"
+    return "user" if source in FIRST_PARTY_SOURCES else "unverified"
+
+
+def observe(
+    db_path: Path | str | None,
+    detail: str,
+    *,
+    context: str = "",
+    source: str = "assistant",
+    kind: str = "note",
+    actor: str | None = None,
+    address: str | None = None,
+    items: list[str] | dict[str, str] | None = None,
+    at: str | None = None,
+    uri: str | None = None,
+    confidence: str | None = None,
+    vec_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append one episode to the ledger, bound to its items, in one transaction. Trust is stamped from the sender."""
+    if not detail or not detail.strip():
+        raise ValueError("detail must not be empty")
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    roles = items if isinstance(items, dict) else {i: "about" for i in (items or [])}
+    with contextlib.closing(connect(target)) as conn:
+        trust = _stamp_trust(conn, source, address)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                f"INSERT INTO episodes(at, kind, source, context, detail, confidence, uri, actor, trust) "
+                f"VALUES (COALESCE(?, {NOW_SQL}), ?, ?, ?, ?, ?, ?, ?, ?)",
+                (at, kind, source, context, detail, confidence, uri, actor, trust),
+            )
+            episode_id = int(cur.lastrowid)
+            unknown = []
+            for item_id, role in roles.items():
+                if conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,)).fetchone() is None:
+                    unknown.append(item_id)
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO episode_items(episode_id, item_id, role) VALUES (?, ?, ?)",
+                    (episode_id, item_id, role),
+                )
+            conn.execute("COMMIT")
+        except Exception as err:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if isinstance(err, sqlite3.Error):
+                raise ValueError(f"SQL error: {err}") from None
+            raise
+    sync_vectors(target, vec_db_path=vec_db_path)
+    out: dict[str, Any] = {"episode_id": episode_id, "trust": trust, "bound": [i for i in roles if i not in unknown]}
+    if unknown:
+        out["unknown_items"] = unknown
+    return out
+
+
+def _loops(conn: sqlite3.Connection, where: str, params: tuple = ()) -> list[dict[str, Any]]:
+    return [dict(r) for r in conn.execute(f"SELECT * FROM v_open_loops WHERE {where}", params).fetchall()]
+
+
+def lens(db_path: Path | str | None, item_id: str, episodes: int = 20) -> dict[str, Any]:
+    """An item as it stands now: its page together with everything recorded since the page was written.
+
+    Episodes newer than the page come first and override it where they differ, except that an `unverified`
+    episode never overrides something the page, Andrii or a known contact established.
+    """
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    with contextlib.closing(connect(target)) as conn:
+        it = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+        if it is None:
+            raise ValueError(f"no item {item_id!r}")
+        ep_cols = "e.id, e.at, e.kind, e.source, e.actor, e.trust, e.context, e.detail, e.uri"
+        newer = [dict(r) for r in conn.execute(
+            f"SELECT {ep_cols} FROM episodes e JOIN episode_items ei ON ei.episode_id = e.id "
+            "WHERE ei.item_id = ? AND e.id > ? AND e.kind <> 'sleep' GROUP BY e.id ORDER BY e.id",
+            (item_id, it["compiled_through"])).fetchall()]
+        earlier = [dict(r) for r in conn.execute(
+            f"SELECT {ep_cols} FROM episodes e JOIN episode_items ei ON ei.episode_id = e.id "
+            "WHERE ei.item_id = ? AND e.id <= ? AND e.kind <> 'sleep' GROUP BY e.id ORDER BY e.id DESC LIMIT ?",
+            (item_id, it["compiled_through"], max(0, int(episodes)))).fetchall()]
+        links = [dict(r) for r in conn.execute(
+            "SELECT src, rel, dst, weight, note FROM links WHERE status = 'active' AND (src = ? OR dst = ?) "
+            "ORDER BY rel, src, dst", (item_id, item_id)).fetchall()]
+        loops = _loops(conn, "item_id = ? OR counterparty_id = ?", (item_id, item_id))
+        revisions = int(conn.execute("SELECT count(*) FROM item_revisions WHERE item_id = ?", (item_id,)).fetchone()[0])
+    unverified = sum(1 for e in newer if e["trust"] == "unverified")
+    if newer:
+        note = (f"{len(newer)} episode(s) are newer than the page and are listed first; they override the page where "
+                "they differ.")
+        if unverified:
+            note += (f" {unverified} of them are unverified: they do not override an established value until "
+                     "Andrii confirms.")
+    else:
+        note = "The page is current with every episode bound to this item."
+    return {
+        "id": it["id"], "kind": it["kind"], "title": it["title"], "status": it["status"], "note": note,
+        "newer_episodes": newer, "open_loops": loops, "page": it["body"], "props": json.loads(it["props"]),
+        "page_updated_at": it["updated_at"], "page_compiled_through": it["compiled_through"],
+        "earlier_versions": revisions, "links": links, "earlier_episodes": earlier,
+    }
+
+
+def wake(db_path: Path | str | None, *, advance: bool = False) -> dict[str, Any]:
+    """What the always-on agent should look at now. `pending` is false when nothing arrived and nothing is due.
+
+    With `advance`, the cursor moves past the episodes returned and the due loops are marked as raised, so the
+    next call does not return them again.
+    """
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    with contextlib.closing(connect(target)) as conn:
+        new = [dict(r) for r in conn.execute("SELECT * FROM v_wake_episodes LIMIT 200").fetchall()]
+        due = [dict(r) for r in conn.execute("SELECT * FROM v_wake_loops").fetchall()]
+        out: dict[str, Any] = {"pending": bool(new or due), "new_episodes": new, "due_loops": due}
+        if not advance or not out["pending"]:
+            out["counts"] = {"new_episodes": len(new), "due_loops": len(due)}
+            if not out["pending"]:
+                return out
+        notes = conn.execute("SELECT body, updated_at FROM agent_notes WHERE name = 'now'").fetchone()
+        out["notes"] = notes["body"] if notes else ""
+        out["notes_updated_at"] = notes["updated_at"] if notes else None
+        out["standing_rules"] = _loops(conn, "kind = 'standing_rule'")
+        out["open_loops_next_14_days"] = _loops(
+            conn, "COALESCE(remind_at, due_at) <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+14 days')")
+        out["recently_told"] = [dict(r) for r in conn.execute(
+            "SELECT at, title, body, loop_id FROM outbox WHERE at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-3 days') "
+            "ORDER BY id DESC LIMIT 15").fetchall()]
+        out["now"] = conn.execute(f"SELECT {NOW_SQL}").fetchone()[0]
+        if advance:
+            conn.execute("BEGIN IMMEDIATE")
+            if new:
+                conn.execute(
+                    f"INSERT INTO cursors(name, pos, updated_at) VALUES ('wake:episode', ?, {NOW_SQL}) "
+                    "ON CONFLICT(name) DO UPDATE SET pos = excluded.pos, updated_at = excluded.updated_at",
+                    (str(new[-1]["id"]),))
+            for loop in due:
+                conn.execute(
+                    f"UPDATE loops SET last_raised_at = {NOW_SQL}, raise_count = raise_count + 1 WHERE id = ?",
+                    (loop["id"],))
+            conn.execute("COMMIT")
+    return out
+
+
+def run_tx(
+    db_path: Path | str | None,
+    statements: list[dict[str, Any] | str],
+    *,
+    vec_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run several SQL statements as one transaction: all of them apply, or none.
+
+    Each statement is a string or `{"query": ..., "params": [...]}`. A parameter written as `"$N.col"` takes column
+    `col` of the first row returned by statement N (0-based), so a later statement can use an id from an earlier one.
+    """
+    if not statements:
+        raise ValueError("no statements")
+    if len(statements) > 50:
+        raise ValueError("at most 50 statements per transaction")
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    vpath = config.vec_db_path(db_path) if vec_db_path is None else Path(vec_db_path)
+    results: list[dict[str, Any]] = []
+    ref = re.compile(r"^\$(\d+)\.(\w+)$")
+
+    def resolve(value: Any) -> Any:
+        m = ref.match(value) if isinstance(value, str) else None
+        if not m:
+            return value
+        n, col = int(m.group(1)), m.group(2)
+        if n >= len(results) or not results[n]["rows"] or col not in results[n]["rows"][0]:
+            raise ValueError(f"{value}: statement {n} returned no column {col!r}")
+        return results[n]["rows"][0][col]
+
+    with contextlib.closing(connect(target, vec_db_path=vpath, attach_vectors=True)) as conn:
+        before = conn.total_changes
+        deadline = time.monotonic() + config.SQL_TIMEOUT_SECONDS * 3
+        conn.execute("BEGIN IMMEDIATE")
+        conn.set_authorizer(_authorizer)
+        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        try:
+            for n, st in enumerate(statements):
+                query, params = (st, None) if isinstance(st, str) else (st.get("query"), st.get("params"))
+                if not query or re.match(r"\s*(begin|commit|rollback|savepoint|release)\b", query, re.I):
+                    raise ValueError(f"statement {n}: transaction control is not allowed inside tx")
+                if isinstance(params, dict):
+                    params = {k: resolve(v) for k, v in params.items()}
+                elif params is not None:
+                    params = [resolve(v) for v in params]
+                try:
+                    cur = conn.execute(query, params if params is not None else [])
+                except sqlite3.Error as err:
+                    raise ValueError(f"statement {n}: {err}") from None
+                if cur.description is None:
+                    results.append({"rows": [], "rows_affected": max(cur.rowcount, 0)})
+                else:
+                    cols = [d[0] for d in cur.description]
+                    rows = [{c: _clip_cell(v) for c, v in zip(cols, raw, strict=True)}
+                            for raw in cur.fetchmany(ROW_LIMIT_MAX)]
+                    results.append({"rows": rows, "rows_affected": max(cur.rowcount, 0)})
+                cur.close()
+            conn.set_authorizer(None)
+            conn.set_progress_handler(None, 0)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.set_authorizer(None)
+            conn.set_progress_handler(None, 0)
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        changed = conn.total_changes - before
+        if vpath.exists():
+            conn.execute("DETACH DATABASE vec")
+    synced = sync_vectors(target, vec_db_path=vpath) if changed > 0 else 0
+    return {"committed": True, "results": results, "vectors_synced": synced}
