@@ -817,3 +817,36 @@ def test_vault_cli_round_trip(server: str, monkeypatch: pytest.MonkeyPatch, caps
     assert cli.main(["loops"]) == 0
     lp = json.loads(capsys.readouterr().out)
     assert lp["rows"] == []
+
+
+def test_init_db_rebuilds_doc_chunks_fts_on_upgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "vault.db"
+    vec_path = tmp_path / "vectors.db"
+    views_dir = tmp_path / "views"
+    views_dir.mkdir()
+    monkeypatch.setattr(config, "LINK_SECRET", "test-link-secret")
+    monkeypatch.setattr(config, "PUBLIC_URL", "https://vault.example")
+
+    # Simulate pre-FTS vectors.db that already has documents + doc_chunks but no doc_chunks_fts.
+    with contextlib.closing(sqlite3.connect(str(vec_path))) as vc:
+        vc.executescript(
+            """
+            CREATE TABLE documents (
+              path TEXT PRIMARY KEY, folder TEXT NOT NULL, name TEXT NOT NULL, media TEXT NOT NULL,
+              mime TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, sha256 TEXT NOT NULL,
+              model TEXT NOT NULL, chunks INTEGER NOT NULL DEFAULT 0
+            ) STRICT;
+            CREATE TABLE doc_chunks (
+              path TEXT NOT NULL REFERENCES documents(path) ON DELETE CASCADE,
+              chunk INTEGER NOT NULL, text TEXT NOT NULL, embedding BLOB NOT NULL,
+              PRIMARY KEY (path, chunk)
+            ) STRICT;
+            INSERT INTO documents VALUES ('Paperless/tax.md', 'Paperless', 'tax.md', 'document',
+                                          'text/markdown', 42, 1.0, 'abc', 'test', 1);
+            INSERT INTO doc_chunks VALUES ('Paperless/tax.md', 0, 'Steuererklaerung TUM receipt 2026', zeroblob(16));
+            """
+        )
+
+    store.init_db(db_path, views_dir=views_dir, vec_db_path=vec_path)
+    res = store.search(db_path, "Steuererklaerung", scope="documents", vec_db_path=vec_path)
+    assert [d["path"] for d in res["documents"]] == ["Paperless/tax.md"]

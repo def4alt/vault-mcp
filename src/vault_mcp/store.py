@@ -151,9 +151,9 @@ def init_db(
         vc.execute("PRAGMA synchronous = NORMAL")
         vc.execute("PRAGMA busy_timeout = 5000")
         vc.executescript(vec_schema)
-        has_chunks = vc.execute("SELECT 1 FROM doc_chunks LIMIT 1").fetchone() is not None
-        has_fts = vc.execute("SELECT 1 FROM doc_chunks_fts LIMIT 1").fetchone() is not None
-        if has_chunks and not has_fts:
+        chunks_n = vc.execute("SELECT count(*) FROM doc_chunks").fetchone()[0]
+        fts_n = vc.execute("SELECT count(*) FROM doc_chunks_fts_docsize").fetchone()[0]
+        if chunks_n > 0 and fts_n != chunks_n:
             vc.execute("INSERT INTO doc_chunks_fts(doc_chunks_fts) VALUES('rebuild')")
     return version
 
