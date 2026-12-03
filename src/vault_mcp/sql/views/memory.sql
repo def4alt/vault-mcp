@@ -1,5 +1,4 @@
--- Deterministic views over the ledger: activity, open loops, what the always-on agent has not seen, and
--- co-occurrence for the nightly sleep.
+-- Deterministic views over the ledger: activity, open loops, and what the always-on agent has not seen.
 
 DROP VIEW IF EXISTS v_cooccurrence_window;
 DROP VIEW IF EXISTS v_cooccurrence;
@@ -30,21 +29,6 @@ LEFT JOIN episodes e ON e.id = ei.episode_id AND e.kind <> 'sleep'
 WHERE i.status = 'active'
 GROUP BY i.id, i.kind, i.title, i.body, i.props, i.updated_at;
 
-CREATE VIEW v_unconsolidated_episodes AS
-SELECT
-  e.id,
-  e.at,
-  e.kind,
-  e.source,
-  e.context,
-  e.detail,
-  e.confidence,
-  e.uri
-FROM episodes e
-WHERE e.kind <> 'sleep'
-  AND e.id > COALESCE((SELECT CAST(pos AS INTEGER) FROM cursors WHERE name = 'sleep:nrem'), 0)
-ORDER BY e.id ASC;
-
 CREATE VIEW v_cooccurrence AS
 SELECT
   a.item_id AS item_a,
@@ -58,22 +42,6 @@ JOIN episode_items b
 JOIN episodes e
   ON e.id = a.episode_id
  AND e.kind <> 'sleep'
-GROUP BY a.item_id, b.item_id
-ORDER BY co_count DESC, last_at DESC;
-
-CREATE VIEW v_cooccurrence_window AS
-SELECT
-  a.item_id AS item_a,
-  b.item_id AS item_b,
-  COUNT(*) AS co_count,
-  MAX(e.at) AS last_at
-FROM episodes e
-JOIN episode_items a ON a.episode_id = e.id
-JOIN episode_items b
-  ON b.episode_id = e.id
- AND a.item_id < b.item_id
-WHERE e.id > COALESCE((SELECT CAST(pos AS INTEGER) FROM cursors WHERE name = 'sleep:shy'), 0)
-  AND e.kind <> 'sleep'
 GROUP BY a.item_id, b.item_id
 ORDER BY co_count DESC, last_at DESC;
 

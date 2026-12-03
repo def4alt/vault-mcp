@@ -45,22 +45,25 @@ INSTRUCTIONS = (
     "proposed, approved, executing, done, failed, rejected) and "
     "`cursors(name, pos, updated_at)`. "
     "Built-in views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, "
-    "`v_active_items`, `v_unconsolidated_episodes`, "
-    "`v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`, `v_study_next`. "
+    "`v_active_items`, `v_cooccurrence`, `v_concept_state`, `v_review_queue`, `v_study_next`. "
+    "Full-text FTS5 tables: `episodes_fts`, `items_fts`, and `vec.doc_chunks_fts`. "
     "Vector tables in the rebuildable vector database are attached read-only as `vec` "
     "(`vec.items_vec`, `vec.episodes_vec`, and the documents index `vec.documents(path, folder, name, media, "
-    "mime, size, sha256, chunks)` + `vec.doc_chunks(path, chunk, text, embedding)`) "
+    "mime, size, sha256, chunks)` + `vec.doc_chunks(path, chunk, text, embedding)` + `vec.doc_chunks_fts`) "
     "with SQL functions `embed(text)` and `cosine(a, b)`.\n\n"
     "Tools:\n"
     "- `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?)`: append one episode bound "
     "to its items; trust is stamped from the sender. This is the write that must always happen.\n"
-    "- `lens(item_id)`: an item as it stands now: episodes newer than its page first (they override the page), "
-    "open loops, the page, links, earlier episodes. Read items through this.\n"
+    "- `search(query, scope='all', limit=15)`: FTS5 full-text search with BM25 snippets across episodes, items, and "
+    "documents.\n"
+    "- `lens(item_id, episodes=50)`: an item as it stands now: episodes newer than its page first (they override "
+    "the page), "
+    "open loops, the page, links, earlier episodes, and `possibly_related` unbound episodes. Read items through this.\n"
     "- `tx(statements)`: several SQL statements as one transaction; `\"$N.col\"` as a parameter takes a column "
     "from statement N's first row.\n"
     "- `wake(advance=false)`: what arrived, what is due and what Andrii approved since the always-on agent last "
     "looked.\n"
-    "- `recall(query, budget=1800, limit=6)`: retrieve working memory (semantic vector hits, exact/opaque matches, "
+    "- `recall(query, budget=1800, limit=6)`: retrieve working memory (semantic vector + FTS5 + exact/opaque matches, "
     "1-hop attached neighbors, open loops, relevant episodes, and matching document passages) within a token budget. "
     "An item with `newer_episodes` has a page older than the ledger: read it with `lens`.\n"
     "- `sql(query, params?, limit=100, cursor?)`: run one parameterized SQL read or write statement; "
@@ -132,8 +135,22 @@ async def observe(
     )
 
 
+@vault.tool(annotations=_annotations("Full-text search across ledger, items, and documents", read_only=True))
+async def search(query: str, scope: str = "all", limit: int = 15) -> dict[str, Any]:
+    """FTS5 lexical search with BM25 snippets across episodes, items, and documents."""
+    return await anyio.to_thread.run_sync(
+        lambda: store.search(
+            config.DB_PATH,
+            query,
+            scope=scope,
+            limit=limit,
+            vec_db_path=config.vec_db_path(),
+        )
+    )
+
+
 @vault.tool(annotations=_annotations("Read an item through the lens", read_only=True))
-async def lens(item_id: str, episodes: int = 20) -> dict[str, Any]:
+async def lens(item_id: str, episodes: int = 50) -> dict[str, Any]:
     """An item as it stands now: episodes newer than its page (they override it), open loops, page, links."""
     return await anyio.to_thread.run_sync(lambda: store.lens(config.DB_PATH, item_id, episodes=episodes))
 

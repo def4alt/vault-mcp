@@ -18,23 +18,27 @@ Two SQLite databases (WAL mode, `STRICT` tables):
     and trust, `agent_notes`, `outbox` and `proposals` (what it prepared and carries out once approved) belong to
     the always-on agent, `cursors` mark job progress.
   - Deterministic views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, `v_active_items`,
-    `v_unconsolidated_episodes`, `v_cooccurrence`, `v_cooccurrence_window`, `v_concept_state`, `v_review_queue`,
-    `v_study_next`. Extra views in `$VAULT_ROOT/usr/views/*.sql` are loaded over them.
+    `v_cooccurrence`, `v_concept_state`, `v_review_queue`, `v_study_next`.
+    Extra views in `$VAULT_ROOT/usr/views/*.sql` are loaded over them.
+  - FTS5 indexes: `episodes_fts` and `items_fts` in `vault.db`, plus `doc_chunks_fts` in `vectors.db`.
 - **`vectors.db`** holds rebuildable scalar-quantized `int8` embeddings (`items_vec`, `episodes_vec`) and the
-  documents index (`documents`, `doc_chunks`: extracted passages of every file under `$DOCS_ROOT`, refreshed every
+  documents index (`documents`, `doc_chunks`, `doc_chunks_fts`: extracted passages of every file under `$DOCS_ROOT`, refreshed every
   `DOCS_SYNC_SECONDS`) with `blake2b` `content_hash` dirty tracking, attached read-only to SQL as `vec`. Excluded
   from canonical backups and rebuildable anytime with `vault-rebuild-vectors`.
 
-## MCP tools
+## MCP tools & CLI
+
+A thin `vault` CLI (`vault search`, `vault lens`, `vault recall`, `vault observe`, `vault sql`, `vault wake`, `vault loops`, `vault doc`) wraps the same Streamable HTTP MCP tools:
 
 - `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?, confidence?)`: append one episode
   bound to its items in one transaction. Trust is stamped here from the sender (`identities`, or the source for
   Andrii's own channels), never chosen by the writer.
-- `lens(item_id, episodes=20)`: an item as it stands now: episodes newer than its page first, open loops, the page,
-  links, earlier episodes.
-- `recall(query, budget=1800, limit=6)`: hybrid `int8` vector KNN across `vec.items_vec` and `vec.episodes_vec`,
+- `search(query, scope='all', limit=15)`: FTS5 full-text search with BM25 snippets across episodes, items, and documents.
+- `lens(item_id, episodes=50)`: an item as it stands now: episodes newer than its page first, open loops, the page,
+  links, earlier episodes, and `possibly_related` unbound episodes.
+- `recall(query, budget=1800, limit=6)`: hybrid `int8` vector KNN + FTS5 across `items` and `episodes`,
   exact slug/title boost, escaped `LIKE` fallback for opaque codes, 1-hop `requires`/`contradicts`/`part_of`/`relates`
-  context, open loops, matching document passages, packed into a token budget. Items whose page is behind the
+  context, open loops, matching document passages (vector + FTS5), packed into a token budget. Items whose page is behind the
   ledger carry `newer_episodes`.
 - `tx(statements)`: several SQL statements as one transaction under the same authorizer; a parameter `"$N.col"`
   takes a column from statement N's first row.

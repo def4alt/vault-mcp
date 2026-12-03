@@ -151,6 +151,10 @@ def init_db(
         vc.execute("PRAGMA synchronous = NORMAL")
         vc.execute("PRAGMA busy_timeout = 5000")
         vc.executescript(vec_schema)
+        has_chunks = vc.execute("SELECT 1 FROM doc_chunks LIMIT 1").fetchone() is not None
+        has_fts = vc.execute("SELECT 1 FROM doc_chunks_fts LIMIT 1").fetchone() is not None
+        if has_chunks and not has_fts:
+            vc.execute("INSERT INTO doc_chunks_fts(doc_chunks_fts) VALUES('rebuild')")
     return version
 
 
@@ -448,29 +452,219 @@ def _fit_passage(doc: dict[str, Any], room: int) -> dict[str, Any] | None:
     return None
 
 
-def _document_hits(vc: sqlite3.Connection, q_vec: bytes | None, k: int) -> list[dict[str, Any]]:
-    """Best document passages for a query, at most one per document, with a download link."""
+def _fts_fallback_query(text: str, *, operator: str = " ") -> str:
+    tokens = [tok for tok in text.split() if re.search(r"[^\W_]", tok, re.UNICODE)]
+    return operator.join('"' + tok.replace('"', '""') + '"' for tok in tokens)
+
+
+def _run_fts(
+    conn: sqlite3.Connection,
+    sql: str,
+    query_text: str,
+    params_after: tuple[Any, ...] = (),
+) -> list[sqlite3.Row]:
+    try:
+        return conn.execute(sql, (query_text, *params_after)).fetchall()
+    except sqlite3.OperationalError:
+        fb = _fts_fallback_query(query_text)
+        if not fb:
+            return []
+        try:
+            return conn.execute(sql, (fb, *params_after)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+
+def _doc_link(path: str) -> str | None:
+    try:
+        return signing.document_link(path)
+    except ValueError:
+        return None
+
+
+def _document_hits(
+    vc: sqlite3.Connection, q_vec: bytes | None, k: int, query_text: str = ""
+) -> list[dict[str, Any]]:
+    """Best document passages for a query (vector KNN + FTS5), at most one per document, with a download link."""
     if vc.execute("SELECT 1 FROM sqlite_master WHERE name = 'doc_chunks'").fetchone() is None:
         return []
+    cap = max(2, k // 2)
     rows = [((r["path"], r["chunk"]), r["embedding"])
             for r in vc.execute("SELECT path, chunk, embedding FROM doc_chunks").fetchall()]
     hits: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for (path, chunk), sim in embed.nearest_int8(q_vec, rows, 4 * k):
+    for (path, chunk), sim in embed.nearest_int8(q_vec, rows, max(24, 8 * k)):
         if sim < DOC_MIN_SIMILARITY or path in seen:
             continue
         seen.add(path)
         meta = vc.execute("SELECT name, mime FROM documents WHERE path = ?", (path,)).fetchone()
         text = vc.execute("SELECT text FROM doc_chunks WHERE path = ? AND chunk = ?", (path, chunk)).fetchone()
-        try:
-            url = signing.document_link(path)
-        except ValueError:
-            url = None
         hits.append({"path": path, "name": meta["name"] if meta else path, "mime": meta["mime"] if meta else None,
-                     "chunk": chunk, "score": round(sim, 4), "text": text["text"] if text else "", "url": url})
-        if len(hits) >= max(1, k // 2):
-            break
+                     "chunk": chunk, "score": round(sim, 4), "text": text["text"] if text else "",
+                     "url": _doc_link(path)})
+        if len(hits) >= cap:
+            return hits
+
+    if query_text.strip() and vc.execute("SELECT 1 FROM sqlite_master WHERE name = 'doc_chunks_fts'").fetchone():
+        fts_rows = _run_fts(
+            vc,
+            """
+            SELECT c.path, c.chunk, c.text, d.name, d.mime, bm25(doc_chunks_fts) AS rank
+            FROM doc_chunks_fts
+            JOIN doc_chunks c ON c.rowid = doc_chunks_fts.rowid
+            JOIN documents d ON d.path = c.path
+            WHERE doc_chunks_fts MATCH ?
+            ORDER BY rank, c.path ASC, c.chunk ASC
+            LIMIT ?
+            """,
+            query_text,
+            (max(6, 2 * k),),
+        )
+        for r in fts_rows:
+            path = r["path"]
+            if path in seen:
+                continue
+            seen.add(path)
+            hits.append({
+                "path": path,
+                "name": r["name"],
+                "mime": r["mime"],
+                "chunk": r["chunk"],
+                "score": round(-float(r["rank"]), 4),
+                "via": "fts",
+                "text": r["text"],
+                "url": _doc_link(path),
+            })
+            if len(hits) >= cap:
+                break
     return hits
+
+
+def search(
+    db_path: Path | str | None,
+    query_text: str,
+    *,
+    scope: str = "all",
+    limit: int = 15,
+    vec_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Full-text search (SQLite FTS5 + BM25 snippets) across episodes, items, and documents."""
+    if not query_text or not query_text.strip():
+        raise ValueError("query must not be empty")
+    if scope not in ("all", "episodes", "items", "documents"):
+        raise ValueError("scope must be one of: all, episodes, items, documents")
+    lim = max(1, min(int(limit), 50))
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    vpath = config.vec_db_path(db_path) if vec_db_path is None else Path(vec_db_path)
+
+    episodes_hits: list[dict[str, Any]] = []
+    items_hits: list[dict[str, Any]] = []
+    doc_hits: list[dict[str, Any]] = []
+
+    with contextlib.closing(connect(target)) as conn:
+        if scope in ("all", "episodes"):
+            rows = _run_fts(
+                conn,
+                """
+                SELECT e.id, e.at, e.kind, e.source, e.actor, e.trust, e.context,
+                       snippet(episodes_fts, -1, '«', '»', '…', 24) AS snippet,
+                       bm25(episodes_fts) AS rank,
+                       (SELECT group_concat(item_id, ',') FROM episode_items WHERE episode_id = e.id) AS items
+                FROM episodes_fts
+                JOIN episodes e ON e.id = episodes_fts.rowid
+                WHERE episodes_fts MATCH ? AND e.kind <> 'sleep'
+                ORDER BY rank, e.id DESC
+                LIMIT ?
+                """,
+                query_text,
+                (lim,),
+            )
+            episodes_hits = [
+                {
+                    "id": int(r["id"]),
+                    "at": r["at"],
+                    "kind": r["kind"],
+                    "source": r["source"],
+                    "actor": r["actor"],
+                    "trust": r["trust"],
+                    "context": r["context"],
+                    "snippet": r["snippet"],
+                    "items": r["items"].split(",") if r["items"] else [],
+                }
+                for r in rows
+            ]
+
+        if scope in ("all", "items"):
+            unfolded = {
+                r["item_id"]: int(r["newer_episodes"])
+                for r in conn.execute("SELECT item_id, newer_episodes FROM v_unfolded").fetchall()
+            }
+            rows = _run_fts(
+                conn,
+                """
+                SELECT i.id, i.kind, i.title, i.status,
+                       snippet(items_fts, -1, '«', '»', '…', 24) AS snippet,
+                       bm25(items_fts) AS rank
+                FROM items_fts
+                JOIN items i ON i.rowid = items_fts.rowid
+                WHERE items_fts MATCH ? AND i.status = 'active'
+                ORDER BY rank, i.id ASC
+                LIMIT ?
+                """,
+                query_text,
+                (lim,),
+            )
+            for r in rows:
+                entry: dict[str, Any] = {
+                    "id": r["id"],
+                    "kind": r["kind"],
+                    "title": r["title"],
+                    "status": r["status"],
+                    "snippet": r["snippet"],
+                }
+                if unfolded.get(r["id"]):
+                    entry["newer_episodes"] = unfolded[r["id"]]
+                items_hits.append(entry)
+
+    if scope in ("all", "documents") and vpath.exists():
+        with contextlib.closing(sqlite3.connect(str(vpath), timeout=5.0, isolation_level=None)) as vc:
+            vc.row_factory = sqlite3.Row
+            if vc.execute("SELECT 1 FROM sqlite_master WHERE name = 'doc_chunks_fts'").fetchone():
+                rows = _run_fts(
+                    vc,
+                    """
+                    SELECT c.path, c.chunk, d.name, d.mime,
+                           snippet(doc_chunks_fts, -1, '«', '»', '…', 24) AS snippet,
+                           bm25(doc_chunks_fts) AS rank
+                    FROM doc_chunks_fts
+                    JOIN doc_chunks c ON c.rowid = doc_chunks_fts.rowid
+                    JOIN documents d ON d.path = c.path
+                    WHERE doc_chunks_fts MATCH ?
+                    ORDER BY rank, c.path ASC, c.chunk ASC
+                    LIMIT ?
+                    """,
+                    query_text,
+                    (lim,),
+                )
+                doc_hits = [
+                    {
+                        "path": r["path"],
+                        "chunk": int(r["chunk"]),
+                        "name": r["name"],
+                        "mime": r["mime"],
+                        "snippet": r["snippet"],
+                        "url": _doc_link(r["path"]),
+                    }
+                    for r in rows
+                ]
+
+    return {
+        "query": query_text,
+        "scope": scope,
+        "episodes": episodes_hits,
+        "items": items_hits,
+        "documents": doc_hits,
+    }
 
 
 def recall(
@@ -509,7 +703,7 @@ def recall(
                     (r["episode_id"], r["embedding"])
                     for r in vc.execute("SELECT episode_id, embedding FROM episodes_vec").fetchall()
                 ]
-                doc_hits = _document_hits(vc, q_vec, k)
+                doc_hits = _document_hits(vc, q_vec, k, query_text=query_text)
         else:
             item_vec_rows = []
             ep_vec_rows = []
@@ -520,6 +714,36 @@ def recall(
             (int(eid), sim)
             for eid, sim in embed.nearest_int8(q_vec, ep_vec_rows, max(4, k))
             if sim >= 0.45
+        ]
+        item_fts_hits = {
+            r["id"]
+            for r in _run_fts(
+                conn,
+                """
+                SELECT i.id FROM items_fts
+                JOIN items i ON i.rowid = items_fts.rowid
+                WHERE items_fts MATCH ? AND i.status = 'active'
+                ORDER BY bm25(items_fts)
+                LIMIT ?
+                """,
+                query_text,
+                (max(6, k),),
+            )
+        }
+        ep_fts_hits = [
+            int(r["id"])
+            for r in _run_fts(
+                conn,
+                """
+                SELECT e.id FROM episodes_fts
+                JOIN episodes e ON e.id = episodes_fts.rowid
+                WHERE episodes_fts MATCH ? AND e.kind <> 'sleep'
+                ORDER BY bm25(episodes_fts)
+                LIMIT ?
+                """,
+                query_text,
+                (max(6, k),),
+            )
         ]
 
         item_like_hits: set[str] = set()
@@ -561,9 +785,12 @@ def recall(
                 re.findall(r"[a-z0-9]+", r["title"].lower())
             )
             exact = 0.65 if terms & slug_tokens else 0.0
+            fts_boost = 0.8 if item_id in item_fts_hits else 0.0
             opaque_boost = 2.0 if item_id in item_like_hits else 0.0
-            total = round(v_sim + exact + opaque_boost, 4)
-            ranked.append((total, item_id, {"vec": v_sim, "exact": exact, "opaque": opaque_boost, "total": total}))
+            total = round(v_sim + exact + fts_boost + opaque_boost, 4)
+            ranked.append((total, item_id, {
+                "vec": v_sim, "exact": exact, "fts": fts_boost, "opaque": opaque_boost, "total": total,
+            }))
 
         ranked.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
         top_items_full: list[dict[str, Any]] = [
@@ -574,6 +801,9 @@ def recall(
         top_set = {it["id"] for it in top_items_full}
 
         direct_ep_ids: list[int] = list(ep_like_hits)
+        for eid in ep_fts_hits:
+            if eid not in direct_ep_ids:
+                direct_ep_ids.append(eid)
         for eid, _ in ep_vec_hits:
             if eid not in direct_ep_ids:
                 direct_ep_ids.append(eid)
@@ -794,7 +1024,13 @@ def _loops(conn: sqlite3.Connection, where: str, params: tuple = ()) -> list[dic
     return [dict(r) for r in conn.execute(f"SELECT * FROM v_open_loops WHERE {where}", params).fetchall()]
 
 
-def lens(db_path: Path | str | None, item_id: str, episodes: int = 20) -> dict[str, Any]:
+def lens(
+    db_path: Path | str | None,
+    item_id: str,
+    episodes: int = 50,
+    *,
+    include_related: bool = True,
+) -> dict[str, Any]:
     """An item as it stands now: its page together with everything recorded since the page was written.
 
     Episodes newer than the page come first and override it where they differ, except that an `unverified`
@@ -814,11 +1050,32 @@ def lens(db_path: Path | str | None, item_id: str, episodes: int = 20) -> dict[s
             f"SELECT {ep_cols} FROM episodes e JOIN episode_items ei ON ei.episode_id = e.id "
             "WHERE ei.item_id = ? AND e.id <= ? AND e.kind <> 'sleep' GROUP BY e.id ORDER BY e.id DESC LIMIT ?",
             (item_id, it["compiled_through"], max(0, int(episodes)))).fetchall()]
+        earlier_total = int(conn.execute(
+            "SELECT count(DISTINCT e.id) FROM episodes e JOIN episode_items ei ON ei.episode_id = e.id "
+            "WHERE ei.item_id = ? AND e.id <= ? AND e.kind <> 'sleep'",
+            (item_id, it["compiled_through"])).fetchone()[0])
         links = [dict(r) for r in conn.execute(
             "SELECT src, rel, dst, weight, note FROM links WHERE status = 'active' AND (src = ? OR dst = ?) "
             "ORDER BY rel, src, dst", (item_id, item_id)).fetchall()]
         loops = _loops(conn, "item_id = ? OR counterparty_id = ?", (item_id, item_id))
         revisions = int(conn.execute("SELECT count(*) FROM item_revisions WHERE item_id = ?", (item_id,)).fetchone()[0])
+        related: list[dict[str, Any]] = []
+        if include_related:
+            title_tokens = [
+                tok for tok in re.findall(r"[^\W_]+", it["title"], re.UNICODE) if len(tok) >= 2
+            ][:8]
+            if title_tokens:
+                match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in title_tokens)
+                related = [dict(r) for r in _run_fts(
+                    conn,
+                    f"SELECT {ep_cols} FROM episodes_fts "
+                    "JOIN episodes e ON e.id = episodes_fts.rowid "
+                    "WHERE episodes_fts MATCH ? AND e.kind <> 'sleep' "
+                    "AND NOT EXISTS (SELECT 1 FROM episode_items ei WHERE ei.episode_id = e.id AND ei.item_id = ?) "
+                    "ORDER BY bm25(episodes_fts), e.id DESC LIMIT 5",
+                    match_expr,
+                    (item_id,),
+                )]
     unverified = sum(1 for e in newer if e["trust"] == "unverified")
     if newer:
         note = (f"{len(newer)} episode(s) are newer than the page and are listed first; they override the page where "
@@ -833,6 +1090,7 @@ def lens(db_path: Path | str | None, item_id: str, episodes: int = 20) -> dict[s
         "newer_episodes": newer, "open_loops": loops, "page": it["body"], "props": json.loads(it["props"]),
         "page_updated_at": it["updated_at"], "page_compiled_through": it["compiled_through"],
         "earlier_versions": revisions, "links": links, "earlier_episodes": earlier,
+        "earlier_episodes_total": earlier_total, "possibly_related": related,
     }
 
 

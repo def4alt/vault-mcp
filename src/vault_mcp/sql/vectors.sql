@@ -38,3 +38,22 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
   embedding BLOB NOT NULL,
   PRIMARY KEY (path, chunk)
 ) STRICT;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
+  path, text,
+  content='doc_chunks', content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_doc_chunks_fts_ai AFTER INSERT ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(rowid, path, text) VALUES (new.rowid, new.path, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_doc_chunks_fts_ad AFTER DELETE ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, path, text) VALUES ('delete', old.rowid, old.path, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_doc_chunks_fts_au AFTER UPDATE OF path, text ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, path, text) VALUES ('delete', old.rowid, old.path, old.text);
+  INSERT INTO doc_chunks_fts(rowid, path, text) VALUES (new.rowid, new.path, new.text);
+END;

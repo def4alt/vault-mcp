@@ -117,9 +117,10 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
         tables = {
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
-        assert tables == {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
-                          "item_revisions", "agent_notes", "outbox", "proposals"}
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        expected_main = {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
+                         "item_revisions", "agent_notes", "outbox", "proposals", "episodes_fts", "items_fts"}
+        assert expected_main <= tables
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
@@ -130,22 +131,28 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
             "trg_items_revision",
             "trg_proposals_decided",
             "trg_proposals_closed",
+            "trg_episodes_fts_ai",
+            "trg_episodes_fts_ad",
+            "trg_episodes_fts_au",
+            "trg_items_fts_ai",
+            "trg_items_fts_ad",
+            "trg_items_fts_au",
         }
 
     with contextlib.closing(store.connect(vec_path)) as vconn:
         vec_tables = {
             r["name"] for r in vconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
-        assert vec_tables == {"items_vec", "episodes_vec", "documents", "doc_chunks"}
+        assert {"items_vec", "episodes_vec", "documents", "doc_chunks", "doc_chunks_fts"} <= vec_tables
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "004-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "005-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 4
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 4
+        assert ver == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 5
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
@@ -237,21 +244,18 @@ def test_tutor_views_and_memory_views_with_cooccurrence_window(env) -> None:
             "INSERT INTO loops(item_id, due_at, text) VALUES ('alex', ?, 'Future loop')",
             (_iso_days_ago(-3.0),),
         )
-        ep1 = _insert_episode(conn, "note", _iso_days_ago(0.2), [("alex", "person"), ("homography", "about")])
-        ep2 = _insert_episode(conn, "miss", _iso_days_ago(0.1), [("alex", "person"), ("homography", "tested")])
+        _insert_episode(conn, "note", _iso_days_ago(0.2), [("alex", "person"), ("homography", "about")])
+        _insert_episode(conn, "miss", _iso_days_ago(0.1), [("alex", "person"), ("homography", "tested")])
         _insert_episode(conn, "sleep", _iso_days_ago(0.05), [("homography", "about")], source="sleep")
-        conn.execute("INSERT INTO cursors(name, pos) VALUES ('sleep:nrem', ?)", (str(ep1),))
-        conn.execute("INSERT INTO cursors(name, pos) VALUES ('sleep:shy', ?)", (str(ep1),))
 
         due = [r["text"] for r in conn.execute("SELECT text FROM v_wake_loops").fetchall()]
         assert due == ["Sync now"]
         assert [r["text"] for r in conn.execute("SELECT text FROM v_open_loops")] == ["Sync now", "Future loop"]
-        uncons = [r["id"] for r in conn.execute("SELECT id FROM v_unconsolidated_episodes").fetchall()]
-        assert uncons == [ep2]
+        views = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'view'").fetchall()}
+        assert "v_unconsolidated_episodes" not in views
+        assert "v_cooccurrence_window" not in views
         co = conn.execute("SELECT item_a, item_b, co_count FROM v_cooccurrence").fetchone()
         assert (co["item_a"], co["item_b"], co["co_count"]) == ("alex", "homography", 2)
-        win = conn.execute("SELECT item_a, item_b, co_count FROM v_cooccurrence_window").fetchone()
-        assert (win["item_a"], win["item_b"], win["co_count"]) == ("alex", "homography", 1)
         active = {r["id"]: r for r in conn.execute("SELECT * FROM v_active_items").fetchall()}
         assert active["homography"]["episode_count"] > 0
         assert active["homography"]["base_level"] is not None
@@ -478,7 +482,7 @@ async def test_auth_keys_gatekeeper_and_live_http(server: str, monkeypatch: pyte
     transport = StreamableHttpTransport(f"{server}/mcp", headers={"Authorization": "Bearer opencode-key"})
     async with Client(transport) as client:
         tools = {t.name for t in await client.list_tools()}
-        assert tools == {"sql", "tx", "observe", "lens", "wake", "recall", "file", "document"}
+        assert tools == {"sql", "tx", "observe", "search", "lens", "wake", "recall", "file", "document"}
         res = await client.call_tool("sql", {"query": "SELECT 1 AS ok"})
         data = res.structured_content or res.data
         assert data["rows"] == [{"ok": 1}]
@@ -518,6 +522,7 @@ async def test_documents_index_read_recall_and_signed_links(env, tmp_path: Path,
     (docs / "University" / "thesis-proposal.md").unlink()
     assert documents.sync(vec_path) == 1
     assert (await call("sql", query="SELECT count(*) AS n FROM vec.doc_chunks"))["rows"] == [{"n": 0}]
+    assert (await call("search", query="monocular", scope="documents"))["documents"] == []
 
 
 async def test_recall_keeps_room_for_documents_beside_long_items(env, monkeypatch) -> None:
@@ -532,8 +537,9 @@ async def test_recall_keeps_room_for_documents_beside_long_items(env, monkeypatc
                    params=[f"insurance-{i}", f"Student health insurance {i}", body])
     query = "student health insurance BKK firmus"
 
-    monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 1.01)  # no relevant passage: items get the whole budget
-    alone = await call("recall", query=query, budget=2400)
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "_document_hits", lambda *a, **kw: [])  # no relevant passage: items get the whole budget
+        alone = await call("recall", query=query, budget=2400)
     assert not alone["documents"] and len(alone["items"]) >= 2
     full = alone["approx_tokens"]  # a budget the items fill exactly, leaving nothing over for a passage
 
@@ -725,7 +731,7 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
                      "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
         conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
                      "VALUES ('event', 'thesis', 'Old', 'dismissed')")
-        assert store.apply_migrations(conn) == 3
+        assert store.apply_migrations(conn) == 4
         rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
         assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
                         ("open_question", "Open question: print or digital?", "thesis", None, "done"),
@@ -733,3 +739,81 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
         assert conn.execute("SELECT trust FROM episodes").fetchone()[0] == "known"
         assert conn.execute("SELECT compiled_through FROM items").fetchone()[0] == ep
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cues'").fetchone() is None
+        assert conn.execute("SELECT 1 FROM cursors WHERE name IN ('sleep:nrem', 'sleep:shy')").fetchone() is None
+
+
+async def test_fts5_search_lens_related_and_recall_doc_fts(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, db_path, vec_path = env
+    await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES ('dlt', 'project', 'DLT Calibration', "
+                            "'Camera homography pipeline with ERR_DLT_491 guard.')")
+    bound = await call("observe", detail="Checked ERR_DLT_491 on 2026-12-09 in logs/run1.", source="user",
+                       context="Calibration check", items=["dlt"])
+    unbound = await call("observe", detail="Calibration log mentioned DLT threshold drift on 2026-12-09.",
+                         source="assistant", context="Afternoon review")
+    await call("sql", query="INSERT INTO episodes(kind, source, context, detail) "
+                            "VALUES ('sleep', 'sleep', 'nightly', 'Calibration sleep summary')")
+
+    (config.DOCS_ROOT / "Manuals").mkdir(parents=True)
+    (config.DOCS_ROOT / "Manuals" / "dlt-guide.md").write_text("Handle ERR_DLT_491 by normalizing coordinates.")
+    assert documents.sync(vec_path) == 1
+
+    # Punctuated FTS5 queries (underscores, dates, paths) must never raise syntax errors and sleep rows stay hidden.
+    for q in ("ERR_DLT_491", "2026-12-09", "logs/run1", "Calibration"):
+        res = await call("search", query=q)
+        assert all(ep["kind"] != "sleep" for ep in res["episodes"])
+    s_code = await call("search", query="ERR_DLT_491")
+    assert [e["id"] for e in s_code["episodes"]] == [bound["episode_id"]]
+    assert [it["id"] for it in s_code["items"]] == ["dlt"]
+    assert [d["path"] for d in s_code["documents"]] == ["Manuals/dlt-guide.md"]
+
+    # lens returns earlier_episodes_total and unbound possibly_related episodes via FTS5.
+    view = await call("lens", item_id="dlt")
+    assert view["earlier_episodes_total"] == 0
+    assert [e["id"] for e in view["possibly_related"]] == [unbound["episode_id"]]
+
+    # recall finds exact lexical document match via doc_chunks_fts even when vector threshold is unreachable.
+    monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 1.01)
+    pkt = await call("recall", query="ERR_DLT_491", budget=2000)
+    assert [d["path"] for d in pkt["documents"]] == ["Manuals/dlt-guide.md"]
+    assert pkt["documents"][0]["via"] == "fts"
+
+    # Snapshot compatibility: integrity_check, foreign_key_check, and counting all non-sqlite_% tables.
+    with contextlib.closing(store.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        tables = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        counts = {t: conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
+        assert counts["episodes"] >= 3 and counts["episodes_fts"] >= 3 and counts["items_fts"] >= 1
+
+
+def test_vault_cli_round_trip(server: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import json
+
+    from vault_mcp import cli
+
+    monkeypatch.setenv("VAULT_MCP_URL", f"{server}/mcp")
+    monkeypatch.setenv("VAULT_MCP_TOKEN", "opencode-key")
+
+    r = cli.main([
+        "sql",
+        "INSERT INTO items(id, kind, title, body) VALUES ('cli-proj', 'project', 'CLI Project', 'Seed')",
+    ])
+    assert r == 0
+    capsys.readouterr()
+
+    assert cli.main(["observe", "Tested CLI round-trip on 2026-12-03.", "--item", "cli-proj", "--source", "user"]) == 0
+    obs = json.loads(capsys.readouterr().out)
+    assert obs["trust"] == "user" and obs["bound"] == ["cli-proj"]
+
+    assert cli.main(["search", "round-trip", "--scope", "episodes"]) == 0
+    sr = json.loads(capsys.readouterr().out)
+    assert len(sr["episodes"]) == 1
+
+    assert cli.main(["lens", "cli-proj"]) == 0
+    ln = json.loads(capsys.readouterr().out)
+    assert ln["id"] == "cli-proj" and len(ln["newer_episodes"]) == 1
+
+    assert cli.main(["loops"]) == 0
+    lp = json.loads(capsys.readouterr().out)
+    assert lp["rows"] == []

@@ -1,6 +1,6 @@
 [project]
 name = "vault-mcp"
-version = "2.4.0"
+version = "2.5.0"
 description = "SQLite-first personal memory MCP server"
 readme = "README.md"
 authors = [
@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 vault-mcp = "vault_mcp.app.server:main"
 vault-rebuild-vectors = "vault_mcp.store:rebuild_cli"
+vault = "vault_mcp.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]
