@@ -119,9 +119,9 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
         }
         expected_main = {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
                          "item_revisions", "agent_notes", "outbox", "proposals", "episodes_fts", "items_fts",
-                         "goals", "runs"}
+                         "goals"}
         assert expected_main <= tables
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
@@ -140,7 +140,6 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
             "trg_items_fts_au",
             "trg_goals_touch",
             "trg_goals_closed",
-            "trg_runs_ended",
             "trg_proposals_expiry",
             "trg_proposals_no_stale_approval",
         }
@@ -153,19 +152,19 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "006-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "007-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 6
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 6
+        assert ver == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 7
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
         assert idx is not None
 
 
-def test_goals_runs_and_proposal_expiry(env) -> None:
+def test_goals_lease_heartbeat_view_and_proposal_expiry(env) -> None:
     _, db_path, _ = env
     with contextlib.closing(store.connect(db_path)) as conn:
         add = ("INSERT INTO goals(id, title, objective, acceptance, verify_cmd, origin, dedup_key) "
@@ -174,17 +173,15 @@ def test_goals_runs_and_proposal_expiry(env) -> None:
         for bad in [("Bad Id", '["x"]', "k2"), ("empty-acceptance", "[]", "k3"), ("dup", '["x"]', "k1")]:
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(add, bad)
-        with pytest.raises(sqlite3.IntegrityError, match="lease"):
-            conn.execute("UPDATE goals SET state = 'running' WHERE id = 'thesis-agenda'")
-        conn.execute("UPDATE goals SET state = 'running', lease_run = 'r1', lease_until = '2099-01-01T00:00:00Z' "
-                     "WHERE id = 'thesis-agenda'")
-        conn.execute("INSERT INTO runs(id, goal_id, attempt, trigger) VALUES ('r1', 'thesis-agenda', 1, 'manual')")
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("INSERT INTO runs(id, goal_id, attempt, trigger) VALUES ('r2', 'thesis-agenda', 1, 'manual')")
-        conn.execute("UPDATE runs SET state = 'succeeded' WHERE id = 'r1'")
-        conn.execute("UPDATE goals SET state = 'done', lease_run = NULL, lease_until = NULL WHERE id = 'thesis-agenda'")
-        assert conn.execute("SELECT closed_at IS NOT NULL FROM goals").fetchone()[0] == 1
-        assert conn.execute("SELECT ended_at IS NOT NULL FROM runs").fetchone()[0] == 1
+        for bad in ["state = 'running'", "state = 'running', lease_until = '2099-01-01T00:00:00Z'"]:
+            with pytest.raises(sqlite3.IntegrityError, match="lease"):
+                conn.execute(f"UPDATE goals SET {bad} WHERE id = 'thesis-agenda'")
+        conn.execute("UPDATE goals SET state = 'running', lease_until = '2099-01-01T00:00:00Z', "
+                     "session_id = 'ses_hb_1' WHERE id = 'thesis-agenda'")
+        assert [tuple(r) for r in conn.execute("SELECT id, state FROM v_heartbeat")] == [("thesis-agenda", "running")]
+        conn.execute("UPDATE goals SET state = 'done', lease_until = NULL WHERE id = 'thesis-agenda'")
+        row = conn.execute("SELECT session_id, closed_at IS NOT NULL FROM goals").fetchone()
+        assert tuple(row) == ("ses_hb_1", 1)
 
         conn.execute("INSERT INTO proposals(title, execute, created_at) VALUES ('Old', 'x', '2020-01-01T00:00:00Z')")
         conn.execute("INSERT INTO proposals(title, execute) VALUES ('Fresh', 'y')")
@@ -192,9 +189,6 @@ def test_goals_runs_and_proposal_expiry(env) -> None:
         with pytest.raises(sqlite3.IntegrityError, match="expired"):
             conn.execute("UPDATE proposals SET status = 'approved' WHERE id = 1")
         conn.execute("UPDATE proposals SET status = 'approved' WHERE id = 2")
-        conn.execute("INSERT INTO outbox(title, dedup_key, status) VALUES ('t', 'd', 'failed')")
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("INSERT INTO outbox(title, dedup_key, status) VALUES ('t', 'e', 'lost')")
 
 
 def test_requires_dag_trigger_blocks_cycles(env) -> None:
@@ -769,7 +763,7 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
                      "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
         conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
                      "VALUES ('event', 'thesis', 'Old', 'dismissed')")
-        assert store.apply_migrations(conn) == 5
+        assert store.apply_migrations(conn) == 6
         rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
         assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
                         ("open_question", "Open question: print or digital?", "thesis", None, "done"),

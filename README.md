@@ -16,11 +16,12 @@ Two SQLite databases (WAL mode, `STRICT` tables):
     open_question, standing_rule), with a counterparty, `due_at` and `remind_at`.
   - `links` are typed edges (an acyclic `requires` DAG is enforced), `identities` map sender addresses to people
     and trust, `agent_notes`, `outbox` and `proposals` (what it prepared and carries out once approved) belong to
-    the always-on agent (outbox rows carry a delivery `status`; a proposal's approval binds to its
-    `payload_hash` and expires after 72 hours), `cursors` mark job progress.
-  - `goals` and `runs` are the heartbeat's queue and run record: a goal is one runnable increment with
-    acceptance criteria, a verify command, an autonomy class and a lease; a run is one attempt at it.
-  - Deterministic views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, `v_active_items`,
+    the always-on agent (a proposal can no longer be approved after `expires_at`, 72 hours), `cursors` mark job
+    progress.
+  - `goals` is the heartbeat's queue: one runnable increment with acceptance criteria, a verify command, an
+    autonomy class and a lease. An attempt is an OpenCode session (`session_id`) plus one audit episode; the
+    vault keeps no copy of what OpenCode already records. `v_heartbeat` shows the queue.
+  - Deterministic views: `v_open_loops`, `v_unfolded`, `v_wake_episodes`, `v_wake_loops`, `v_heartbeat`, `v_active_items`,
     `v_cooccurrence`, `v_concept_state`, `v_review_queue`, `v_study_next`.
     Extra views in `$VAULT_ROOT/usr/views/*.sql` are loaded over them.
   - FTS5 indexes: `episodes_fts` and `items_fts` in `vault.db`, plus `doc_chunks_fts` in `vectors.db`.
