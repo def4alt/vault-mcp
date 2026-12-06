@@ -98,14 +98,26 @@ def apply_migrations(conn: sqlite3.Connection, migrations_dir: Path | None = Non
         if ver <= current:
             continue
         sql_text = path.read_text(encoding="utf-8")
-        conn.execute("PRAGMA foreign_keys = ON")
+        # A table rebuild (dropping and recreating a parent such as `episodes`) must not cascade into its children
+        # while the rows are copied. FK enforcement is a no-op inside a transaction, so it goes off around the
+        # script and the result is checked before the migration is accepted.
+        conn.execute("PRAGMA foreign_keys = OFF")
         try:
-            conn.executescript(f"BEGIN;\n{sql_text}\nPRAGMA user_version = {ver};\nCOMMIT;")
+            # No COMMIT in the script: the foreign-key check must run before the migration is accepted, and a
+            # violation must roll the whole script back (SQLite's documented 12-step rebuild order).
+            conn.executescript(f"BEGIN;\n{sql_text}\nPRAGMA user_version = {ver};")
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise sqlite3.IntegrityError(
+                    f"migration {path.name} left foreign key violations: {[tuple(v) for v in violations[:5]]}"
+                )
+            conn.execute("COMMIT")
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
-        conn.execute("PRAGMA foreign_keys = ON")
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
         current = ver
     return current
 
@@ -949,22 +961,116 @@ def recall(
 
 # ---- Ledger: observe, lens, wake, tx ----
 
-# Andrii and his own agents
-FIRST_PARTY_SOURCES = frozenset({"user", "assistant", "session", "calendar", "collaborator", "tutor"})
+# Trust has four levels, from strongest to weakest:
+#   user       Andrii's own words and channels (typed notes, calendar, mail sent from one of his addresses)
+#   known      an address in `identities`, or an authenticated message from an institutional domain
+#   agent      an episode an agent wrote on his behalf: a summary, a claim, a session note, a heartbeat result
+#   unverified cold inbound mail, bulk senders, groups, and anything else
+TRUST_LEVELS = ("user", "known", "agent", "unverified")
+
+# Sources that are Andrii himself. `email` is not here: his Sent mail becomes `user` through the address in
+# `identities`, so inbound mail from a stranger never does.
+USER_SOURCES = frozenset({"user", "calendar"})
+
+# Episodes an agent wrote. `assistant` and `session` are the notes his coding agents keep; `collaborator` and
+# `heartbeat` are the always-on agents; `tutor` is the teaching agent; `web` is a clipping.
+AGENT_SOURCES = frozenset({"assistant", "collaborator", "heartbeat", "tutor", "session", "web"})
+
+# Where the ingest's authentication result lives. `auth` holds the message's Authentication-Results summary, such
+# as 'dkim=pass dmarc=pass'. Only an aligned DMARC pass can make an institutional domain `known`: a DKIM pass for
+# the sending ESP (the Nova Post case, d=esputnik.com with dmarc=fail for novapost.com) is not enough.
+_AUTH_PASS_MARKERS = ("dmarc=pass",)
 NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"(?:phone|mobile|whatsapp|tel)[^\n]{0,40}?(\+?\d[\d\s().\-]{7,}\d)", re.IGNORECASE)
+_PHONE_LIKE_RE = re.compile(r"^[+()\d][\d\s().\-]{6,}$")
 
-def _stamp_trust(conn: sqlite3.Connection, source: str, address: str | None) -> str:
+
+def _normalize_address(address: str | None) -> str | None:
+    if address is None:
+        return None
+    value = address.strip().lower()
+    if not value:
+        return None
+    # A phone or chat id may arrive spaced ('+20 10 01092596'); identities store it compact. Without this, an
+    # ingest that passes the raw WhatsApp key never matches the identity row.
+    if "@" not in value and _PHONE_LIKE_RE.match(value):
+        compact = re.sub(r"[^\d+]", "", value)
+        if len(re.sub(r"\D", "", compact)) >= 8:
+            return compact
+    return value
+
+
+def _auth_passed(auth: str | None) -> bool:
+    """True only for a `dmarc=pass` token, never for a bare address or a From header.
+
+    The ingest is trusted to put the aligned DMARC result for the From domain in `auth`; this function does not
+    parse `header.from` or recompute alignment. A DKIM pass for another domain (the Nova Post case) is not enough.
+    """
+    if not auth:
+        return False
+    value = auth.strip().lower()
+    return any(marker in value for marker in _AUTH_PASS_MARKERS)
+
+
+def identity_config(path: Path | str | None = None) -> dict[str, Any]:
+    """The reviewed identity seed: Andrii's own addresses and the institutional domains he accepts.
+
+    Lives in `$VAULT_ROOT/usr/identities.json` so his addresses are not in this repository. A missing or broken
+    file means no seeded addresses and no institutional domains, which fails safe: everything stays `unverified`.
+    """
+    target = Path(path) if path is not None else config.VAULT_ROOT / "usr" / "identities.json"
+    empty: dict[str, Any] = {"own_addresses": [], "institutional_domains": []}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    own = [a for a in (_normalize_address(x) for x in raw.get("own_addresses", []) if isinstance(x, str)) if a]
+    domains = []
+    for value in raw.get("institutional_domains", []):
+        if isinstance(value, str) and value.strip():
+            domains.append(value.strip().lower().lstrip("@."))
+    return {"own_addresses": own, "institutional_domains": domains}
+
+
+def _institutional_domain(address: str, domains: list[str] | tuple[str, ...] | set[str]) -> bool:
+    domain = address.rsplit("@", 1)[-1] if "@" in address else ""
+    return any(domain == d or domain.endswith("." + d) for d in domains)
+
+
+def _stamp_trust(
+    conn: sqlite3.Connection,
+    source: str,
+    address: str | None,
+    *,
+    auth: str | None = None,
+    sent: bool = False,
+    identity_config_data: dict[str, Any] | None = None,
+) -> str:
     """How far a source can be trusted. Decided here from who sent it, never by the writer.
 
-    Andrii's own channels are `user`; an address in `identities` carries that row's trust; the rest is `unverified`.
+    An agent's episode is `agent` whatever it carries. His own address is `user` only when the episode is his
+    own words (`source` user/calendar), came from a Sent folder (`sent`), or the message passes DMARC: a
+    spoofed From header alone is not enough. Any other address is `known` only from its `identities` row, or, for
+    an institutional domain, from a `dmarc=pass` result.
     """
-    if address:
-        row = conn.execute("SELECT trust FROM identities WHERE address = ?", (address.strip().lower(),)).fetchone()
+    if source in AGENT_SOURCES:
+        return "agent"
+    normalized = _normalize_address(address)
+    if normalized is not None:
+        cfg = identity_config_data if identity_config_data is not None else identity_config()
+        row = conn.execute("SELECT trust FROM identities WHERE address = ?", (normalized,)).fetchone()
         if row is not None:
+            if row["trust"] == "user":
+                return "user" if (sent or source in USER_SOURCES or _auth_passed(auth)) else "unverified"
             return row["trust"]
+        if _auth_passed(auth) and _institutional_domain(normalized, cfg["institutional_domains"]):
+            return "known"
         return "unverified"
-    return "user" if source in FIRST_PARTY_SOURCES else "unverified"
+    return "user" if source in USER_SOURCES else "unverified"
 
 
 def observe(
@@ -976,25 +1082,38 @@ def observe(
     kind: str = "note",
     actor: str | None = None,
     address: str | None = None,
+    auth: str | None = None,
+    sent: bool = False,
     items: list[str] | dict[str, str] | None = None,
     at: str | None = None,
     uri: str | None = None,
     confidence: str | None = None,
     vec_db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Append one episode to the ledger, bound to its items, in one transaction. Trust is stamped from the sender."""
+    """Append one episode to the ledger, bound to its items, in one transaction. Trust is stamped from the sender.
+
+    `address` is the sender's email address, phone number or chat id when the episode came from outside. When the
+    local part was never observable but the message authenticates for an institutional domain, pass `@domain`
+    (for example '@tum.de') rather than guessing a person's mailbox. `auth` is the message's
+    Authentication-Results summary (for example 'dkim=pass dmarc=pass'); it is required for an institutional
+    domain to reach `known` without a prior exchange. `sent` is true only when the episode came from the account's
+    Sent folder; a From header alone never makes an own address `user`.
+    """
     if not detail or not detail.strip():
         raise ValueError("detail must not be empty")
     target = Path(db_path) if db_path is not None else config.DB_PATH
     roles = items if isinstance(items, dict) else {i: "about" for i in (items or [])}
+    normalized = _normalize_address(address)
+    auth_value = auth.strip() if auth and auth.strip() else None
     with contextlib.closing(connect(target)) as conn:
-        trust = _stamp_trust(conn, source, address)
+        trust = _stamp_trust(conn, source, normalized, auth=auth_value, sent=sent)
         conn.execute("BEGIN IMMEDIATE")
         try:
             cur = conn.execute(
-                f"INSERT INTO episodes(at, kind, source, context, detail, confidence, uri, actor, trust) "
-                f"VALUES (COALESCE(?, {NOW_SQL}), ?, ?, ?, ?, ?, ?, ?, ?)",
-                (at, kind, source, context, detail, confidence, uri, actor, trust),
+                f"INSERT INTO episodes(at, kind, source, context, detail, confidence, uri, actor, address, auth, "
+                f"sent, trust) VALUES (COALESCE(?, {NOW_SQL}), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (at, kind, source, context, detail, confidence, uri, actor, normalized, auth_value, int(sent),
+                 trust),
             )
             episode_id = int(cur.lastrowid)
             unknown = []
@@ -1014,10 +1133,228 @@ def observe(
                 raise ValueError(f"SQL error: {err}") from None
             raise
     sync_vectors(target, vec_db_path=vec_db_path)
-    out: dict[str, Any] = {"episode_id": episode_id, "trust": trust, "bound": [i for i in roles if i not in unknown]}
+    out: dict[str, Any] = {
+        "episode_id": episode_id,
+        "trust": trust,
+        "address": normalized,
+        "auth": auth_value,
+        "sent": bool(sent),
+        "bound": [i for i in roles if i not in unknown],
+    }
     if unknown:
         out["unknown_items"] = unknown
     return out
+
+
+_NAME_STOPWORDS = frozenset({"the", "and", "von", "van", "der", "die", "das", "dr", "prof", "herr", "frau"})
+
+
+def _person_addresses(item: sqlite3.Row) -> list[str]:
+    """The addresses a person page itself carries, with a guard against picking up a third party's address.
+
+    An email is accepted only when one of the person's name tokens appears in its local part. A phone is accepted
+    only when the page labels it as a phone, mobile, WhatsApp or tel number. This is evidence from the page, not
+    from the From header of a message.
+    """
+    tokens = [
+        tok for tok in re.findall(r"[a-z0-9]+", (item["title"] or "").lower())
+        if len(tok) >= 3 and tok not in _NAME_STOPWORDS
+    ]
+    body = item["body"] or ""
+    found: list[str] = []
+    for raw in _EMAIL_RE.findall(body):
+        local = raw.lower().split("@", 1)[0]
+        if any(tok in local for tok in tokens):
+            found.append(raw.lower())
+    for raw in _PHONE_RE.findall(body):
+        digits = re.sub(r"[^\d+]", "", raw)
+        if len(re.sub(r"\D", "", digits)) >= 8:
+            found.append(digits)
+    seen: set[str] = set()
+    return [a for a in found if not (a in seen or seen.add(a))]
+
+
+def seed_identities(
+    db_path: Path | str | None,
+    *,
+    own_addresses: list[str] | None = None,
+    dry_run: bool = True,
+    include_item_addresses: bool = True,
+) -> dict[str, Any]:
+    """Seed `identities` from evidence already in the vault.
+
+    (a) Andrii's own addresses, from `$VAULT_ROOT/usr/identities.json` (or the argument), as `user`.
+    (b) Addresses carried by an active person item, as `known`, when the address matches the person's name.
+    (c) A prior two-way exchange is not in the ledger yet; the ingest adds it with `record_exchange` on the first
+        reply, so this function does not invent it.
+
+    Idempotent. Never demotes an existing `user` row. `dry_run` reports what it would write and changes nothing.
+    """
+    cfg = identity_config()
+    own = own_addresses if own_addresses is not None else cfg["own_addresses"]
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    proposed: list[dict[str, Any]] = []
+    for raw in own:
+        normalized = _normalize_address(raw)
+        if normalized:
+            proposed.append({"address": normalized, "item_id": None, "trust": "user",
+                             "note": "Andrii's own address", "source": "own"})
+    with contextlib.closing(connect(target)) as conn:
+        if include_item_addresses:
+            for item in conn.execute(
+                "SELECT id, title, body FROM items WHERE kind = 'person' AND status = 'active' ORDER BY id"
+            ).fetchall():
+                for normalized in _person_addresses(item):
+                    proposed.append({"address": normalized, "item_id": item["id"], "trust": "known",
+                                     "note": f"address on person item {item['id']}", "source": "person_item"})
+        # One row per address; an own address wins over a person-page hit.
+        merged: dict[str, dict[str, Any]] = {}
+        for row in proposed:
+            current = merged.get(row["address"])
+            if current is None or (row["source"] == "own" and current["source"] != "own"):
+                merged[row["address"]] = row
+        rows = list(merged.values())
+        if not dry_run and rows:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for row in rows:
+                    if row["source"] == "own":
+                        conn.execute(
+                            "INSERT INTO identities(address, item_id, trust, note) VALUES (?, ?, 'user', ?) "
+                            "ON CONFLICT(address) DO UPDATE SET trust = 'user', "
+                            "item_id = COALESCE(identities.item_id, excluded.item_id), "
+                            "note = CASE WHEN identities.note = '' THEN excluded.note ELSE identities.note END",
+                            (row["address"], row["item_id"], row["note"]),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO identities(address, item_id, trust, note) VALUES (?, ?, 'known', ?) "
+                            "ON CONFLICT(address) DO UPDATE SET "
+                            "trust = CASE WHEN identities.trust = 'user' THEN 'user' "
+                            "WHEN identities.trust = 'unverified' THEN 'known' ELSE identities.trust END, "
+                            "item_id = COALESCE(identities.item_id, excluded.item_id), "
+                            "note = CASE WHEN identities.note = '' THEN excluded.note ELSE identities.note END",
+                            (row["address"], row["item_id"], row["note"]),
+                        )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    return {"dry_run": dry_run, "counts": {"proposed": len(rows)}, "rows": rows}
+
+
+def record_exchange(
+    db_path: Path | str | None,
+    address: str,
+    *,
+    item_id: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Record the first two-way exchange with an address: inbound from them and outbound from Andrii.
+
+    That is evidence a From header alone is not. The address becomes `known` (or stays `user` when it is one of
+    Andrii's own), and later inbound episodes from it are stamped from this row. Idempotent; never demotes.
+    """
+    normalized = _normalize_address(address)
+    if normalized is None:
+        raise ValueError("address must not be blank")
+    cfg = identity_config()
+    is_own = normalized in cfg["own_addresses"]
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    with contextlib.closing(connect(target)) as conn:
+        existing = conn.execute("SELECT * FROM identities WHERE address = ?", (normalized,)).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if existing is None:
+                trust = "user" if is_own else "known"
+                conn.execute(
+                    "INSERT INTO identities(address, item_id, trust, note) VALUES (?, ?, ?, ?)",
+                    (normalized, item_id, trust, note),
+                )
+                created = True
+            else:
+                if is_own:
+                    trust = "user"
+                elif existing["trust"] == "unverified":
+                    trust = "known"
+                else:
+                    trust = existing["trust"]
+                conn.execute(
+                    "UPDATE identities SET trust = ?, item_id = COALESCE(?, item_id), "
+                    "note = CASE WHEN ? <> '' THEN ? ELSE note END WHERE address = ?",
+                    (trust, item_id, note, note, normalized),
+                )
+                created = False
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        for_id = item_id if item_id is not None else (existing["item_id"] if existing is not None else None)
+    return {"address": normalized, "trust": trust, "created": created, "item_id": for_id}
+
+
+def restamp_trust(
+    db_path: Path | str | None,
+    *,
+    since: str | None = None,
+    senders: dict[int | str, str] | None = None,
+    auth: dict[int | str, str | None] | None = None,
+    sent: dict[int | str, bool] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Re-derive `trust` for existing episodes from a reviewed sender map.
+
+    Episodes written before the address was kept cannot re-derive their own sender. `senders` maps episode id to
+    address, `auth` to its authentication result and `sent` to whether it came from a Sent folder; all come from a
+    reviewed file, never from the From header alone. A foreign episode with no address in the row and none in the
+    map is left alone: the re-stamp never demotes what it cannot reclassify. Agent and own-channel episodes are
+    source-derived and need no map. `dry_run` reports the changes and writes nothing.
+    """
+    sender_map = {int(k): _normalize_address(v) for k, v in (senders or {}).items()}
+    auth_map = {int(k): v for k, v in (auth or {}).items()}
+    sent_map = {int(k): bool(v) for k, v in (sent or {}).items()}
+    cfg = identity_config()
+    target = Path(db_path) if db_path is not None else config.DB_PATH
+    where = "WHERE at >= ?" if since else ""
+    params: tuple = (since,) if since else ()
+    with contextlib.closing(connect(target)) as conn:
+        rows = conn.execute(
+            f"SELECT id, at, source, actor, address, auth, sent, trust FROM episodes {where} ORDER BY id", params
+        ).fetchall()
+        changes: list[dict[str, Any]] = []
+        for row in rows:
+            address = row["address"] or sender_map.get(int(row["id"]))
+            if address is None and row["source"] not in AGENT_SOURCES and row["source"] not in USER_SOURCES:
+                continue
+            new_trust = _stamp_trust(
+                conn, row["source"], address,
+                auth=row["auth"] or auth_map.get(int(row["id"])),
+                sent=bool(row["sent"]) or sent_map.get(int(row["id"]), False),
+                identity_config_data=cfg,
+            )
+            if new_trust != row["trust"]:
+                changes.append({
+                    "id": int(row["id"]), "source": row["source"], "actor": row["actor"], "address": address,
+                    "from": row["trust"], "to": new_trust,
+                })
+        if not dry_run and changes:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany("UPDATE episodes SET trust = ? WHERE id = ?",
+                                 [(c["to"], c["id"]) for c in changes])
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    counts: dict[str, int] = {}
+    for change in changes:
+        key = f"{change['from']}->{change['to']}"
+        counts[key] = counts.get(key, 0) + 1
+    return {"dry_run": dry_run, "since": since, "examined": len(rows), "changed": len(changes),
+            "counts": counts, "changes": changes}
 
 
 def _loops(conn: sqlite3.Connection, where: str, params: tuple = ()) -> list[dict[str, Any]]:

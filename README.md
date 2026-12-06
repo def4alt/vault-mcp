@@ -8,8 +8,11 @@ each stamped with how far its source can be trusted; items, open loops and links
 Two SQLite databases (WAL mode, `STRICT` tables):
 
 - **`vault.db`**, managed by numbered forward-only migrations (`sql/migrations/`, tracked by `PRAGMA user_version`):
-  - `episodes` is the ledger: what was observed, when, from which `source`, by which `actor`, with `trust`
-    (`user`, `known`, `unverified`). Triggers refuse edits and deletes; only `trust` and `confidence` can change.
+  - `episodes` is the ledger: what was observed, when, from which `source`, by which `actor`, with `address` and
+    `auth` (the sender and the ingest's authentication result) and `trust`. The four levels are `user` (Andrii's own
+    words and channels), `known` (an address in `identities`, or an authenticated institutional sender), `agent`
+    (an agent wrote it), and `unverified` (cold, bulk or otherwise unproven). Triggers refuse edits and deletes;
+    only `trust` and `confidence` can change.
   - `items` are the things the ledger is about. A body is a page written at some point; `compiled_through` is the
     last episode it takes into account, and a trigger keeps every earlier page in `item_revisions`.
   - `loops` hold everything waiting on someone or on a date (reminder, commitment, waiting_on, deadline,
@@ -32,11 +35,21 @@ Two SQLite databases (WAL mode, `STRICT` tables):
 
 ## MCP tools & CLI
 
-A thin `vault` CLI (`vault search`, `vault lens`, `vault recall`, `vault observe`, `vault sql`, `vault wake`, `vault loops`, `vault doc`) wraps the same Streamable HTTP MCP tools:
+A thin `vault` CLI (`vault search`, `vault lens`, `vault recall`, `vault observe`, `vault sql`, `vault wake`, `vault loops`, `vault doc`, `vault seed-identities`, `vault exchange`, `vault restamp-trust`) wraps the same Streamable HTTP MCP tools:
 
-- `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?, confidence?)`: append one episode
-  bound to its items in one transaction. Trust is stamped here from the sender (`identities`, or the source for
-  Andrii's own channels), never chosen by the writer.
+- `observe(detail, context?, source?, kind?, actor?, address?, auth?, items?, at?, uri?, confidence?)`: append
+  one episode bound to its items in one transaction. Trust is stamped here from the sender: an agent source is
+  `agent`, one of Andrii's own addresses is `user`, an address in `identities` carries that row's trust, and any
+  other address is `known` only when `auth` contains a `dmarc=pass` result and its domain is in the institutional
+  list. A From header alone never reaches `known`. When the local part was never observable, pass `@domain` (for
+  example `@tum.de`) with the auth result: the domain is trusted, the person is not guessed.
+- `seed_identities(dry_run=true)`: idempotently seed `identities` from Andrii's own addresses (kept outside this
+  repository in `$VAULT_ROOT/usr/identities.json`) and from active person items whose page carries an address that
+  matches the person's name.
+- `record_exchange(address, item_id?, note?)`: the first reply in both directions makes an address `known`; the
+  ingest calls it once per new contact. Until then a cold sender stays `unverified`.
+- `restamp_trust(since?, senders?, auth?, dry_run=true)`: re-derive trust for existing episodes from a reviewed
+  episode-id to sender map. Rows without an address and without a map entry are left alone.
 - `search(query, scope='all', limit=15)`: FTS5 full-text search with BM25 snippets across episodes, items, and documents.
 - `lens(item_id, episodes=50)`: an item as it stands now: episodes newer than its page first, open loops, the page,
   links, earlier episodes, and `possibly_related` unbound episodes.

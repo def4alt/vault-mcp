@@ -37,7 +37,8 @@ INSTRUCTIONS = (
     "`loops(id, kind, text, item_id, counterparty_id, due_at, remind_at, status, episode_id, last_raised_at, "
     "raise_count, created_at, closed_at)` (everything waiting on someone or on a date; kind: reminder, commitment, "
     "waiting_on, deadline, open_question, standing_rule; status: open, done, dropped), "
-    "`episodes(id, at, kind, source, actor, trust, context, detail, confidence, uri)` (append-only), "
+    "`episodes(id, at, kind, source, actor, address, auth, sent, trust, context, detail, confidence, uri)` "
+    "(append-only; trust is user, known, agent, or unverified), "
     "`episode_items(episode_id, item_id, role)`, `identities(address, item_id, trust, note)`, "
     "`agent_notes(name, body, updated_at)`, `outbox(id, at, title, body, loop_id, dedup_key)`, "
     "`proposals(id, title, summary, prepared, execute, status, loop_id, episode_id, answer, result, created_at, "
@@ -59,8 +60,13 @@ INSTRUCTIONS = (
     "mime, size, sha256, chunks)` + `vec.doc_chunks(path, chunk, text, embedding)` + `vec.doc_chunks_fts`) "
     "with SQL functions `embed(text)` and `cosine(a, b)`.\n\n"
     "Tools:\n"
-    "- `observe(detail, context?, source?, kind?, actor?, address?, items?, at?, uri?)`: append one episode bound "
-    "to its items; trust is stamped from the sender. This is the write that must always happen.\n"
+    "- `observe(detail, context?, source?, kind?, actor?, address?, auth?, sent?, items?, at?, uri?)`: append one "
+    "episode bound to its items; trust is stamped from the sender (user, known, agent, unverified). This is the "
+    "write that must always happen.\n"
+    "- `seed_identities(dry_run=true)`: seed `identities` from Andrii's own addresses (in "
+    "`$VAULT_ROOT/usr/identities.json`) and from active person items that carry an address; idempotent.\n"
+    "- `record_exchange(address, item_id?, note?)`: record the first two-way exchange, which makes an address "
+    "`known` and stamps its later mail from the `identities` row.\n"
     "- `search(query, scope='all', limit=15)`: FTS5 full-text search with BM25 snippets across episodes, items, and "
     "documents.\n"
     "- `lens(item_id, episodes=50)`: an item as it stands now: episodes newer than its page first (they override "
@@ -122,6 +128,8 @@ async def observe(
     kind: str = "note",
     actor: str | None = None,
     address: str | None = None,
+    auth: str | None = None,
+    sent: bool = False,
     items: list[str] | dict[str, str] | None = None,
     at: str | None = None,
     uri: str | None = None,
@@ -131,14 +139,46 @@ async def observe(
 
     source: where it came from (user, assistant, session, calendar, email, whatsapp, telegram, web, ...).
     actor: who said it. address: the sender's email address, phone number or chat id when it came from outside;
-    trust (user, known, unverified) is stamped from it. items: ids it concerns, or {id: role}. Unknown ids are
-    reported, and the episode is kept either way.
+    when the local part was never observable, '@domain' with the auth result. trust (user, known, agent,
+    unverified) is stamped from it. auth: the message's Authentication-Results summary
+    (for example 'dkim=pass dmarc=pass'); an institutional domain reaches `known` only with a passing result.
+    sent: true only when the episode came from the account's Sent folder; a From header alone is not enough.
+    items: ids it concerns, or {id: role}. Unknown ids are reported, and the episode is kept either way.
     """
     return await anyio.to_thread.run_sync(
         lambda: store.observe(
             config.DB_PATH, detail, context=context, source=source, kind=kind, actor=actor, address=address,
-            items=items, at=at, uri=uri, confidence=confidence, vec_db_path=config.vec_db_path(),
+            auth=auth, sent=sent, items=items, at=at, uri=uri, confidence=confidence, vec_db_path=config.vec_db_path(),
         )
+    )
+
+
+@vault.tool(annotations=_annotations("Seed identities from own addresses and person items", read_only=False))
+async def seed_identities(dry_run: bool = True) -> dict[str, Any]:
+    """Seed `identities` from Andrii's own addresses and from person items that already carry an address."""
+    return await anyio.to_thread.run_sync(lambda: store.seed_identities(config.DB_PATH, dry_run=dry_run))
+
+
+@vault.tool(annotations=_annotations("Record the first two-way exchange with an address", read_only=False))
+async def record_exchange(address: str, item_id: str | None = None, note: str = "") -> dict[str, Any]:
+    """A reply in both directions is evidence a From header is not: the address becomes `known` (or `user`)."""
+    return await anyio.to_thread.run_sync(
+        lambda: store.record_exchange(config.DB_PATH, address, item_id=item_id, note=note)
+    )
+
+
+@vault.tool(annotations=_annotations("Re-derive episode trust from a reviewed sender map", read_only=False))
+async def restamp_trust(
+    since: str | None = None,
+    senders: dict[str, str] | None = None,
+    auth: dict[str, str | None] | None = None,
+    sent: dict[str, bool] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Re-derive trust from a reviewed map of episode id to sender address, auth result and Sent-folder flag."""
+    return await anyio.to_thread.run_sync(
+        lambda: store.restamp_trust(config.DB_PATH, since=since, senders=senders, auth=auth, sent=sent,
+                                    dry_run=dry_run)
     )
 
 

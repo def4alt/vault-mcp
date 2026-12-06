@@ -121,7 +121,7 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
                          "item_revisions", "agent_notes", "outbox", "proposals", "episodes_fts", "items_fts",
                          "goals"}
         assert expected_main <= tables
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
@@ -152,12 +152,12 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "007-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "008-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 7
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 7
+        assert ver == 8
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 8
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
@@ -514,7 +514,10 @@ async def test_auth_keys_gatekeeper_and_live_http(server: str, monkeypatch: pyte
     transport = StreamableHttpTransport(f"{server}/mcp", headers={"Authorization": "Bearer opencode-key"})
     async with Client(transport) as client:
         tools = {t.name for t in await client.list_tools()}
-        assert tools == {"sql", "tx", "observe", "search", "lens", "wake", "recall", "file", "document"}
+        assert tools == {
+            "sql", "tx", "observe", "search", "lens", "wake", "recall", "file", "document",
+            "seed_identities", "record_exchange", "restamp_trust",
+        }
         res = await client.call_tool("sql", {"query": "SELECT 1 AS ok"})
         data = res.structured_content or res.data
         assert data["rows"] == [{"ok": 1}]
@@ -763,7 +766,7 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
                      "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
         conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
                      "VALUES ('event', 'thesis', 'Old', 'dismissed')")
-        assert store.apply_migrations(conn) == 6
+        assert store.apply_migrations(conn) == 7
         rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
         assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
                         ("open_question", "Open question: print or digital?", "thesis", None, "done"),
