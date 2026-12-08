@@ -12,7 +12,6 @@ SELECT
   e.id AS episode_id,
   e.at,
   e.kind,
-  e.confidence,
   (julianday(e.at) - julianday(LAG(e.at) OVER (
     PARTITION BY i.id ORDER BY e.at, e.id
   ))) * 24.0 AS gap_hours,

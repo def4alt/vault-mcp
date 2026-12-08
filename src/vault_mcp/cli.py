@@ -70,25 +70,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ob.add_argument("--kind", default="note")
     ob.add_argument("--actor", default=None)
     ob.add_argument("--address", default=None)
-    ob.add_argument("--auth", default=None, help="Authentication-Results summary, e.g. 'dkim=pass dmarc=pass'")
-    ob.add_argument("--sent", action="store_true", help="the episode came from the account's Sent folder")
     ob.add_argument("--item", action="append", dest="items", default=[])
     ob.add_argument("--at", default=None)
     ob.add_argument("--uri", default=None)
-
-    si = sub.add_parser("seed-identities", help="Seed identities from own addresses and person items")
-    si.add_argument("--apply", action="store_true", help="write the rows (default: dry run)")
-
-    ex = sub.add_parser("exchange", help="Record the first two-way exchange with an address")
-    ex.add_argument("address")
-    ex.add_argument("--item", default=None)
-    ex.add_argument("--note", default="")
-
-    rs = sub.add_parser("restamp-trust", help="Re-derive trust from a reviewed sender map (JSON)")
-    rs.add_argument("--file", required=True,
-                    help="JSON with senders {episode_id: address} and auth {episode_id: result}")
-    rs.add_argument("--since", default=None, help="only episodes at or after this ISO time")
-    rs.add_argument("--apply", action="store_true", help="write the changes (default: dry run)")
 
     sq = sub.add_parser("sql", help="Run one parameterized SQL statement")
     sq.add_argument("query")
@@ -127,10 +111,6 @@ def _tool_and_args(ns: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             args["actor"] = ns.actor
         if ns.address is not None:
             args["address"] = ns.address
-        if ns.auth is not None:
-            args["auth"] = ns.auth
-        if ns.sent:
-            args["sent"] = True
         if ns.items:
             args["items"] = ns.items
         if ns.at is not None:
@@ -138,25 +118,6 @@ def _tool_and_args(ns: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         if ns.uri is not None:
             args["uri"] = ns.uri
         return "observe", args
-    if ns.cmd == "seed-identities":
-        return "seed_identities", {"dry_run": not ns.apply}
-    if ns.cmd == "exchange":
-        args = {"address": ns.address, "note": ns.note}
-        if ns.item is not None:
-            args["item_id"] = ns.item
-        return "record_exchange", args
-    if ns.cmd == "restamp-trust":
-        payload = json.loads(Path(ns.file).read_text(encoding="utf-8"))
-        args = {
-            "senders": payload.get("senders", {}),
-            "auth": payload.get("auth", {}),
-            "sent": payload.get("sent", {}),
-            "dry_run": not ns.apply,
-        }
-        since = ns.since if ns.since is not None else payload.get("since")
-        if since is not None:
-            args["since"] = since
-        return "restamp_trust", args
     if ns.cmd == "sql":
         args = {"query": ns.query, "limit": ns.limit}
         if ns.params:

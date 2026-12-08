@@ -1,6 +1,6 @@
 [project]
 name = "vault-mcp"
-version = "2.5.1"
+version = "2.8.0"
 description = "SQLite-first personal memory MCP server"
 readme = "README.md"
 authors = [

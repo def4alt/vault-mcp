@@ -86,7 +86,7 @@ ORDER BY newer_episodes DESC, newest_at DESC;
 
 -- What the always-on agent has not seen yet: episodes other writers recorded since its cursor.
 CREATE VIEW v_wake_episodes AS
-SELECT e.id, e.at, e.kind, e.source, e.actor, e.trust, e.context, e.detail, e.uri,
+SELECT e.id, e.at, e.kind, e.source, e.actor, e.address, e.context, e.detail, e.uri,
   (SELECT group_concat(item_id, ',') FROM episode_items WHERE episode_id = e.id) AS items
 FROM episodes e
 WHERE e.id > COALESCE((SELECT CAST(pos AS INTEGER) FROM cursors WHERE name = 'wake:episode'), 0)

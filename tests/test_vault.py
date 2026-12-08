@@ -117,11 +117,11 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
         tables = {
             r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
         }
-        expected_main = {"items", "links", "loops", "episodes", "episode_items", "cursors", "identities",
+        expected_main = {"items", "links", "loops", "episodes", "episode_items", "cursors",
                          "item_revisions", "agent_notes", "outbox", "proposals", "episodes_fts", "items_fts",
                          "goals"}
         assert expected_main <= tables
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         triggers = conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         assert {r["name"] for r in triggers} == {
             "trg_links_requires_no_cycle_ins",
@@ -134,7 +134,6 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
             "trg_proposals_closed",
             "trg_episodes_fts_ai",
             "trg_episodes_fts_ad",
-            "trg_episodes_fts_au",
             "trg_items_fts_ai",
             "trg_items_fts_ad",
             "trg_items_fts_au",
@@ -152,12 +151,12 @@ def test_two_db_split_and_migrations_versioning(env, tmp_path: Path) -> None:
 
     mdir = tmp_path / "migrations"
     shutil.copytree(store.MIGRATIONS_DIR, mdir)
-    (mdir / "008-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
+    (mdir / "009-extra.sql").write_text("CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);")
     with contextlib.closing(store.connect(db_path)) as conn:
         ver = store.apply_migrations(conn, migrations_dir=mdir)
-        assert ver == 8
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
-        assert store.apply_migrations(conn, migrations_dir=mdir) == 8
+        assert ver == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert store.apply_migrations(conn, migrations_dir=mdir) == 9
         idx = conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_updated'"
         ).fetchone()
@@ -455,7 +454,6 @@ async def test_recall_and_resources_over_fastmcp(env) -> None:
 
     opaque = await call("recall", query="ERR_DLT_491 pixel coords", budget=1800, limit=4)
     assert opaque["items"][0]["id"] == "homography"
-    assert opaque["items"][0]["score"]["opaque"] > 0.0
     assert [loop["text"] for loop in opaque["open_loops"]] == ["Check Hartley normalization first"]
 
     ep_pkt = await call("recall", query="telemetry freeze landing flare", budget=1800, limit=1)
@@ -465,7 +463,7 @@ async def test_recall_and_resources_over_fastmcp(env) -> None:
     exam_pkt = await call("recall", query="robotics exam", budget=1800, limit=1)
     assert exam_pkt["items"][0]["id"] == "robotics-exam"
     assert "homography" in {it["id"] for it in exam_pkt["attached_items"]}
-    assert exam_pkt["approx_tokens"] <= 1800
+    assert store._estimate_tokens(exam_pkt) <= 1800
 
     async with Client(build()) as c:
         schema_parts = await c.read_resource("vault://schema")
@@ -516,7 +514,6 @@ async def test_auth_keys_gatekeeper_and_live_http(server: str, monkeypatch: pyte
         tools = {t.name for t in await client.list_tools()}
         assert tools == {
             "sql", "tx", "observe", "search", "lens", "wake", "recall", "file", "document",
-            "seed_identities", "record_exchange", "restamp_trust",
         }
         res = await client.call_tool("sql", {"query": "SELECT 1 AS ok"})
         data = res.structured_content or res.data
@@ -575,14 +572,14 @@ async def test_recall_keeps_room_for_documents_beside_long_items(env, monkeypatc
     with monkeypatch.context() as mp:
         mp.setattr(store, "_document_hits", lambda *a, **kw: [])  # no relevant passage: items get the whole budget
         alone = await call("recall", query=query, budget=2400)
-    assert not alone["documents"] and len(alone["items"]) >= 2
-    full = alone["approx_tokens"]  # a budget the items fill exactly, leaving nothing over for a passage
+    assert not alone.get("documents") and len(alone["items"]) >= 2
+    full = store._estimate_tokens(alone)  # a budget the items fill exactly, leaving nothing over for a passage
 
     monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 0.05)  # hashed test embeddings score lower than Harrier
     pkt = await call("recall", query=query, budget=full)
     assert pkt["items"], "items still come first"
     assert [d["path"] for d in pkt["documents"]] == ["Paperless/bkk-firmus.md"]
-    assert pkt["approx_tokens"] <= full
+    assert store._estimate_tokens(pkt) <= full
 
 
 async def test_recall_clips_a_passage_after_a_long_first_item(env, monkeypatch) -> None:
@@ -605,7 +602,7 @@ async def test_recall_clips_a_passage_after_a_long_first_item(env, monkeypatch) 
     assert [i["id"] for i in tight["items"]][:1] == ["contabo"]  # the first item always comes, over the reserve
     doc = tight["documents"][0]
     assert doc["clipped"] and doc["text"].endswith(" …") and len(doc["text"]) < len(passage)
-    assert tight["approx_tokens"] <= item_cost + 250
+    assert store._estimate_tokens(tight) <= item_cost + 250
 
 
 async def test_blob_links_and_verify(env) -> None:
@@ -675,36 +672,33 @@ async def test_ledger_observe_lens_wake_and_tx(env) -> None:
     with contextlib.closing(store.connect(db_path)) as conn:
         _insert_item(conn, "flat", "project", body="Rent: 780 EUR.")
         _insert_item(conn, "landlord", "person")
-        conn.execute("INSERT INTO identities(address, item_id) VALUES ('brenner@example.org', 'landlord')")
 
-    # trust is stamped from the sender, never chosen by the writer
     mine = await call("observe", detail="I want the hallway painted white.", source="user", items=["flat"])
     known = await call("observe", detail="Rent goes up to 825 EUR from September.", source="email", actor="Brenner",
                        address="Brenner@Example.org", items={"flat": "about", "landlord": "person", "nope": "about"})
     cold = await call("observe", detail="Rent in this building is 600 EUR.", source="email", actor="ImmoRadar",
                       address="news@immoradar.example", items=["flat"])
-    assert (mine["trust"], known["trust"], cold["trust"]) == ("user", "known", "unverified")
     assert known["bound"] == ["flat", "landlord"] and known["unknown_items"] == ["nope"]
 
     # the lens shows everything newer than the page first
     view = await call("lens", item_id="flat")
     assert [e["id"] for e in view["newer_episodes"]] == [mine["episode_id"], known["episode_id"], cold["episode_id"]]
-    assert "1 of them are unverified" in view["note"] and view["page"] == "Rent: 780 EUR."
+    assert view["note"].startswith("3 episode(s) are newer") and view["page"] == "Rent: 780 EUR."
+    assert next(e for e in view["newer_episodes"] if e["id"] == known["episode_id"])["address"] == "brenner@example.org"
+    assert "trust" not in view["newer_episodes"][0] and "uri" not in view["newer_episodes"][0]
     pkt = await call("recall", query="flat rent", budget=1800, limit=2)
     assert next(it for it in pkt["items"] if it["id"] == "flat")["newer_episodes"] == 3
 
-    # the ledger cannot be edited or deleted; trust can be promoted
+    # the ledger cannot be edited or deleted
     with pytest.raises(ToolError, match="append-only"):
         await call("sql", query="UPDATE episodes SET detail = 'x' WHERE id = ?", params=[cold["episode_id"]])
     with pytest.raises(ToolError, match="append-only"):
         await call("sql", query="DELETE FROM episodes WHERE id = ?", params=[cold["episode_id"]])
-    await call("sql", query="UPDATE episodes SET trust = 'known' WHERE id = ?", params=[cold["episode_id"]])
 
     # a whole-page write keeps the old page and brings the page up to the ledger
     await call("sql", query="UPDATE items SET body = 'Rent: 825 EUR since September.' WHERE id = 'flat'")
     view = await call("lens", item_id="flat")
-    assert view["newer_episodes"] == [] and view["earlier_versions"] == 1
-    assert view["page_compiled_through"] == cold["episode_id"] and len(view["earlier_episodes"]) == 3
+    assert "newer_episodes" not in view and "note" not in view and len(view["earlier_episodes"]) == 3
     with contextlib.closing(store.connect(db_path)) as conn:
         assert conn.execute("SELECT body FROM item_revisions WHERE item_id = 'flat'").fetchone()[0] == "Rent: 780 EUR."
 
@@ -766,12 +760,11 @@ def test_migration_moves_cues_into_loops(tmp_path: Path) -> None:
                      "VALUES ('event', 'thesis', 'thesis', 'Open question: print or digital?', 'done')")
         conn.execute("INSERT INTO cues(trigger_kind, on_item_id, action, status) "
                      "VALUES ('event', 'thesis', 'Old', 'dismissed')")
-        assert store.apply_migrations(conn) == 7
+        assert store.apply_migrations(conn) == 8
         rows = [tuple(r) for r in conn.execute("SELECT kind, text, item_id, due_at, status FROM loops ORDER BY id")]
         assert rows == [("reminder", "Send draft", "thesis", "2027-01-05", "open"),
                         ("open_question", "Open question: print or digital?", "thesis", None, "done"),
                         ("reminder", "Old", "thesis", None, "dropped")]
-        assert conn.execute("SELECT trust FROM episodes").fetchone()[0] == "known"
         assert conn.execute("SELECT compiled_through FROM items").fetchone()[0] == ep
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cues'").fetchone() is None
         assert conn.execute("SELECT 1 FROM cursors WHERE name IN ('sleep:nrem', 'sleep:shy')").fetchone() is None
@@ -801,16 +794,15 @@ async def test_fts5_search_lens_related_and_recall_doc_fts(env, monkeypatch: pyt
     assert [it["id"] for it in s_code["items"]] == ["dlt"]
     assert [d["path"] for d in s_code["documents"]] == ["Manuals/dlt-guide.md"]
 
-    # lens returns earlier_episodes_total and unbound possibly_related episodes via FTS5.
+    # lens lists unbound possibly_related episodes via FTS5.
     view = await call("lens", item_id="dlt")
-    assert view["earlier_episodes_total"] == 0
+    assert "earlier_episodes" not in view
     assert [e["id"] for e in view["possibly_related"]] == [unbound["episode_id"]]
 
     # recall finds exact lexical document match via doc_chunks_fts even when vector threshold is unreachable.
     monkeypatch.setattr(store, "DOC_MIN_SIMILARITY", 1.01)
     pkt = await call("recall", query="ERR_DLT_491", budget=2000)
     assert [d["path"] for d in pkt["documents"]] == ["Manuals/dlt-guide.md"]
-    assert pkt["documents"][0]["via"] == "fts"
 
     # Snapshot compatibility: integrity_check, foreign_key_check, and counting all non-sqlite_% tables.
     with contextlib.closing(store.connect(db_path)) as conn:
@@ -839,7 +831,7 @@ def test_vault_cli_round_trip(server: str, monkeypatch: pytest.MonkeyPatch, caps
 
     assert cli.main(["observe", "Tested CLI round-trip on 2026-12-03.", "--item", "cli-proj", "--source", "user"]) == 0
     obs = json.loads(capsys.readouterr().out)
-    assert obs["trust"] == "user" and obs["bound"] == ["cli-proj"]
+    assert obs["bound"] == ["cli-proj"] and set(obs) == {"episode_id", "bound"}
 
     assert cli.main(["search", "round-trip", "--scope", "episodes"]) == 0
     sr = json.loads(capsys.readouterr().out)
