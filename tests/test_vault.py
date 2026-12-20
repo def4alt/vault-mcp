@@ -877,3 +877,61 @@ def test_init_db_rebuilds_doc_chunks_fts_on_upgrade(tmp_path: Path, monkeypatch:
     store.init_db(db_path, views_dir=views_dir, vec_db_path=vec_path)
     res = store.search(db_path, "Steuererklaerung", scope="documents", vec_db_path=vec_path)
     assert [d["path"] for d in res["documents"]] == ["Paperless/tax.md"]
+
+
+async def test_search_and_recall_respect_supersession(env) -> None:
+    await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES "
+                            "('widget', 'concept', 'Widget', 'The widget is red.')")
+    old = await call("observe", detail="The widget is red, I checked it.", context="Widget check",
+                     source="user", items=["widget"])
+    new = await call(
+        "observe",
+        detail=f"Correction to episode {old['episode_id']}: the widget is blue, not red.",
+        context="Correction: the widget is blue, not red",
+        source="user", kind="decision", items=["widget"],
+    )
+
+    found = await call("search", query="widget red")
+    assert old["episode_id"] not in [e["id"] for e in found["episodes"]]
+    assert new["episode_id"] in [e["id"] for e in found["episodes"]]
+    stale = next(e for e in found["superseded_episodes"] if e["id"] == old["episode_id"])
+    assert stale["stale"] is True and new["episode_id"] in stale["superseded_by"]
+    fixed = next(e for e in found["episodes"] if e["id"] == new["episode_id"])
+    assert fixed["supersedes"] == [old["episode_id"]]
+
+    packet = await call("recall", query="what color is the widget", budget=1200, limit=3)
+    ids = [e["id"] for e in packet["episodes"]]
+    assert new["episode_id"] in ids and old["episode_id"] not in ids
+    assert packet["episodes"][0].get("supersedes") == [old["episode_id"]]
+    item = next(i for i in packet["items"] if i["id"] == "widget")
+    assert item.get("stale") is True and item.get("newer_episodes") >= 1
+    assert "body" not in item and item.get("page_omitted") is True
+    assert store._estimate_tokens(packet) <= 1200
+
+
+async def test_recall_caps_pages_matches_loops_and_downweights_sources(env) -> None:
+    huge = "Widget blue notes. " + " ".join(f"widget-detail-{n}" for n in range(700))
+    await call("sql", query="INSERT INTO items(id, kind, title, body, compiled_through) VALUES "
+                            "('widget', 'concept', 'Widget', ?, 0)", params=[huge])
+    ep = await call("observe", detail="Latest widget state: the widget is blue after the swap.",
+                    source="user", items=["widget"])
+    await call("sql", query="UPDATE items SET body = ?, compiled_through = ? WHERE id = 'widget'",
+               params=[huge, ep["episode_id"]])
+    await call("sql", query="INSERT INTO loops(kind, item_id, text) VALUES "
+                            "('reminder', 'widget', 'Mon 21 Dec: widget flight ICN 09:50 to CDG')")
+    source_body = "Health insurance policy email. " + " ".join(f"policy-{n}" for n in range(400))
+    await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES "
+                            "('health-letter', 'source', 'Health insurance policy email', ?)", params=[source_body])
+    await call("sql", query="INSERT INTO items(id, kind, title, body) VALUES "
+                            "('health-cover', 'concept', 'Health insurance cover', 'My health insurance cover.')")
+
+    packet = await call("recall", query="widget flight Monday blue", budget=1200, limit=4)
+    assert ep["episode_id"] in [e["id"] for e in packet["episodes"]]
+    widget = next(i for i in packet["items"] if i["id"] == "widget")
+    assert widget.get("clipped") is True and len(widget["body"]) < len(huge)
+    assert any("widget flight" in loop["text"] for loop in packet["open_loops"])
+    assert store._estimate_tokens(packet) <= 1200
+
+    health = await call("recall", query="health insurance policy", budget=1200, limit=4)
+    assert health["items"][0]["id"] == "health-cover"
+    assert "health-letter" not in [i["id"] for i in health["items"][:1]]

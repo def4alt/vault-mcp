@@ -5,6 +5,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -575,6 +576,187 @@ def _document_hits(
     return hits
 
 
+# ---- Supersession ----
+
+_SUPERSESSION_STOPWORDS = frozenset(
+    "a an and are as at be by did do does for from had has have how i in is it me my of on or our so that the "
+    "their there this to was we were what when where which who why will with you your about not but they them "
+    "then than into over after before during between out up down off again further once here all any both each "
+    "few more most other some such no nor only own same too very can just should now also got get gets made make "
+    "new old still one two three first last day days today time date episode episodes note notes andrii he his "
+    "him she her we us i'm i've don't didn't it's".split()
+)
+_EXPLICIT_SUPERSESSION_PATTERNS = (
+    re.compile(r"correction to episodes?\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)", re.I),
+    re.compile(r"supersedes?\s+(?:episodes?\s+)?(\d+(?:\s*(?:,|and|&)\s*\d+)*)", re.I),
+    re.compile(r"\bepisodes?\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)\s+(?:is|are)\s+superseded", re.I),
+    re.compile(
+        r"\bepisodes?\s+(\d+(?:\s*(?:,|and|&)\s*\d+)*)\s+(?:record|have|had|contain)"
+        r"[^.\n]{0,120}\b(?:wrong|incorrect|corrected)",
+        re.I,
+    ),
+)
+_CORRECTION_START_RE = re.compile(r"^\s*(?:correction|corrected|revised)\b", re.I)
+_CORRECTION_MENTION_RE = re.compile(r"\bcorrection to episodes?\b|\bsupersedes episodes?\b", re.I)
+_OUTCOME_RE = re.compile(
+    r"\balready rented out\b|\binzwischen vergeben\b|\bsuccessfully submitted\b|\bwill not be submitted\b|"
+    r"\bdecided not to\b|\bAndrii dropped\b",
+    re.I,
+)
+
+
+def _supersession_tokens(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(w) >= 3 and w not in _SUPERSESSION_STOPWORDS
+    }
+
+
+def _detect_supersessions(conn: sqlite3.Connection) -> dict[int, list[int]]:
+    """Map a superseded episode id to later episodes that correct or supersede it.
+
+    Signals: explicit references ("Correction to episode N", "supersedes episodes N, M") and later corrective or
+    resolution episodes bound to the same item with strong token overlap.
+    """
+    rows = conn.execute("SELECT id, context, detail FROM episodes WHERE kind <> 'sleep' ORDER BY id").fetchall()
+    if not rows:
+        return {}
+    ids = [int(r["id"]) for r in rows]
+    context = {int(r["id"]): r["context"] or "" for r in rows}
+    detail = {int(r["id"]): r["detail"] or "" for r in rows}
+    text = {eid: f"{context[eid]} {detail[eid]}" for eid in ids}
+    tokens = {eid: _supersession_tokens(text[eid]) for eid in ids}
+    df: dict[str, int] = {}
+    for toks in tokens.values():
+        for word in toks:
+            df[word] = df.get(word, 0) + 1
+    n_docs = len(ids)
+    idf = {word: math.log((n_docs + 1) / (count + 1)) + 1 for word, count in df.items()}
+
+    item_eps: dict[str, list[int]] = {}
+    item_ids: dict[int, set[str]] = {}
+    for r in conn.execute("SELECT episode_id, item_id FROM episode_items").fetchall():
+        eid = int(r["episode_id"])
+        if eid in text:
+            item_eps.setdefault(r["item_id"], []).append(eid)
+            item_ids.setdefault(eid, set()).add(r["item_id"])
+
+    links: dict[int, set[int]] = {}
+
+    def link(old: int, new: int) -> None:
+        if old < new and old in text:
+            links.setdefault(old, set()).add(new)
+
+    explicit_eps: set[int] = set()
+    for eid in ids:
+        found = False
+        for pattern in _EXPLICIT_SUPERSESSION_PATTERNS:
+            for match in pattern.finditer(text[eid]):
+                for old in (int(x) for x in re.findall(r"\d+", match.group(1))):
+                    if old < eid:
+                        link(old, eid)
+                        found = True
+        if found or _CORRECTION_MENTION_RE.search(text[eid]):
+            explicit_eps.add(eid)
+
+    for eid in ids:
+        if eid in explicit_eps:
+            continue
+        ctx, det = context[eid], detail[eid]
+        kind = None
+        if _CORRECTION_START_RE.search(ctx) or _CORRECTION_START_RE.search(det):
+            kind = "correction"
+        elif len(det) <= 700 and len(item_ids.get(eid, ())) <= 2 and _OUTCOME_RE.search(f"{ctx} {det}"):
+            kind = "outcome"
+        if kind is None:
+            continue
+        candidates: set[int] = set()
+        for iid in item_ids.get(eid, ()):
+            candidates.update(o for o in item_eps.get(iid, ()) if o < eid)
+        windows: list[set[str]] = []
+        if kind == "outcome":
+            full = f"{ctx} {det}"
+            spans = [m.span() for m in re.finditer(r"[^.!?\n]+", full)]
+            for match in _OUTCOME_RE.finditer(full):
+                for lo, hi in spans:
+                    if lo <= match.start() < hi:
+                        # use the sentence containing the cue, clipped to a readable window
+                        lo_w = max(lo, match.start() - 200)
+                        hi_w = min(hi, match.end() + 200)
+                        windows.append(_supersession_tokens(full[lo_w:hi_w]))
+                        break
+        for old in sorted(candidates):
+            common = tokens[eid] & tokens[old]
+            if not common:
+                continue
+            score = sum(idf[word] for word in common)
+            jaccard = len(common) / max(1, len(tokens[eid] | tokens[old]))
+            ok = False
+            if kind == "correction":
+                ok = score >= 55 and jaccard >= 0.15 and len(common) >= 5
+            else:
+                if score >= 55 and jaccard >= 0.10 and len(common) >= 5:
+                    ok = any(len(common & window) >= 2 for window in windows)
+                if not ok:
+                    ok = any(
+                        sum(1 for word in (common & window) if df.get(word, 0) <= 30) >= 2
+                        for window in windows
+                    )
+                if not ok and context[old].startswith("Answer to open question"):
+                    if sum(1 for word in common if df.get(word, 0) <= 16) >= 2:
+                        ok = True
+            if ok:
+                link(old, eid)
+    return {old: sorted(new) for old, new in sorted(links.items())}
+
+
+def _fresh_supersessors(eid: int, links: dict[int, list[int]]) -> list[int]:
+    """Terminal (not themselves superseded) episodes that supersede `eid`."""
+    if eid not in links:
+        return []
+    seen: set[int] = set()
+    stack = list(links[eid])
+    terminals: set[int] = set()
+    while stack:
+        nxt = stack.pop()
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        if nxt in links:
+            stack.extend(links[nxt])
+        else:
+            terminals.add(nxt)
+    return sorted(terminals) or sorted(seen)
+
+
+def _supersedes_index(links: dict[int, list[int]]) -> dict[int, list[int]]:
+    reverse: dict[int, set[int]] = {}
+    for old, news in links.items():
+        for new in news:
+            reverse.setdefault(new, set()).add(old)
+    return {new: sorted(olds) for new, olds in reverse.items()}
+
+
+def _snippet_for(context: str, detail: str, query_text: str, width: int = 30) -> str:
+    """A query-centred excerpt for an episode that did not come from FTS."""
+    text = " ".join(f"{context} {detail}".split())
+    words = list(re.finditer(r"\S+", text))
+    if not words:
+        return ""
+    terms = [t for t in re.findall(r"[^\W_]+", query_text.lower()) if len(t) >= 2 and t not in _STOPWORDS]
+    hits = [
+        i for i, w in enumerate(words)
+        if any(w.group(0).lower().strip(".,;:()[]«»'\"") == term for term in terms)
+    ]
+    center = 0
+    if hits:
+        counts = [(sum(1 for h in hits if abs(h - i) <= width // 2), -i) for i in hits]
+        center = -max(counts)[1]
+    lo = max(0, center - width // 2)
+    hi = min(len(words), lo + width)
+    return text[words[lo].start():words[hi - 1].end()] + ("…" if hi < len(words) else "")
+
+
 def search(
     db_path: Path | str | None,
     query_text: str,
@@ -593,6 +775,7 @@ def search(
     vpath = config.vec_db_path(db_path) if vec_db_path is None else Path(vec_db_path)
 
     episodes_hits: list[dict[str, Any]] = []
+    superseded_episodes: list[dict[str, Any]] = []
     items_hits: list[dict[str, Any]] = []
     doc_hits: list[dict[str, Any]] = []
 
@@ -612,9 +795,11 @@ def search(
                 LIMIT ?
                 """,
                 query_text,
-                (lim,),
+                (max(lim, 30),),
             )
-            episodes_hits = [
+            links = _detect_supersessions(conn)
+            supersedes = _supersedes_index(links)
+            raw: list[dict[str, Any]] = [
                 _clean({
                     "id": int(r["id"]),
                     "at": r["at"],
@@ -627,6 +812,61 @@ def search(
                 })
                 for r in rows
             ]
+            rank_of = {ep["id"]: i for i, ep in enumerate(raw)}
+            inject_rank: dict[int, int] = {}
+            for ep in raw:
+                if ep["id"] in links:
+                    for new_id in _fresh_supersessors(ep["id"], links):
+                        inject_rank[new_id] = min(inject_rank.get(new_id, rank_of[ep["id"]]), rank_of[ep["id"]])
+            entries = {ep["id"]: ep for ep in raw}
+            missing = sorted(eid for eid in inject_rank if eid not in entries)
+            if missing:
+                ph = ",".join("?" for _ in missing)
+                for r in conn.execute(
+                    f"SELECT e.id, e.at, e.kind, e.source, e.actor, e.context, e.detail, "
+                    f"(SELECT group_concat(item_id, ',') FROM episode_items WHERE episode_id = e.id) AS items "
+                    f"FROM episodes e WHERE e.id IN ({ph}) ORDER BY e.id DESC",
+                    tuple(missing),
+                ).fetchall():
+                    entries[int(r["id"])] = _clean({
+                        "id": int(r["id"]),
+                        "at": r["at"],
+                        "kind": r["kind"],
+                        "source": r["source"],
+                        "actor": r["actor"],
+                        "context": r["context"],
+                        "snippet": _snippet_for(r["context"] or "", r["detail"] or "", query_text),
+                        "items": r["items"].split(",") if r["items"] else [],
+                    })
+            order = sorted(
+                entries,
+                key=lambda eid: (
+                    min(rank_of.get(eid, 10**6), inject_rank.get(eid, 10**6)),
+                    0 if eid in rank_of else 1,
+                    eid,
+                ),
+            )
+            fresh_hits: list[dict[str, Any]] = []
+            stale_hits: list[dict[str, Any]] = []
+            for eid in order:
+                entry = entries[eid]
+                if eid in links:
+                    stale = {
+                        **entry,
+                        "stale": True,
+                        "superseded_by": _fresh_supersessors(eid, links),
+                    }
+                    if eid in supersedes:
+                        stale["supersedes"] = supersedes[eid]
+                    if len(stale_hits) < lim:
+                        stale_hits.append(stale)
+                    continue
+                if eid in supersedes:
+                    entry = {**entry, "supersedes": supersedes[eid]}
+                if len(fresh_hits) < lim:
+                    fresh_hits.append(entry)
+            episodes_hits = fresh_hits
+            superseded_episodes = stale_hits
 
         if scope in ("all", "items"):
             unfolded = {
@@ -658,7 +898,54 @@ def search(
                 }
                 if unfolded.get(r["id"]):
                     entry["newer_episodes"] = unfolded[r["id"]]
+                    entry["stale"] = True
                 items_hits.append(entry)
+            if scope == "all" and episodes_hits and supersedes:
+                query_terms = {
+                    w for w in re.findall(r"[a-z0-9]+", query_text.lower())
+                    if len(w) >= 3 and w not in _STOPWORDS
+                }
+                item_ids = [it["id"] for it in items_hits]
+                ph_items = ",".join("?" for _ in item_ids)
+                sup_ids = tuple(supersedes)
+                ph_sup = ",".join("?" for _ in sup_ids)
+                known = {e["id"] for e in episodes_hits} | {e["id"] for e in superseded_episodes}
+                injected: list[dict[str, Any]] = []
+                for r in conn.execute(
+                    f"""
+                    SELECT e.id, e.at, e.kind, e.source, e.actor, e.context, e.detail,
+                           (SELECT group_concat(item_id, ',') FROM episode_items WHERE episode_id = e.id) AS items
+                    FROM episodes e
+                    JOIN episode_items ei ON ei.episode_id = e.id
+                    WHERE ei.item_id IN ({ph_items}) AND e.id IN ({ph_sup}) AND e.kind <> 'sleep'
+                    ORDER BY e.id DESC LIMIT 12
+                    """,
+                    (*tuple(item_ids), *sup_ids),
+                ).fetchall():
+                    eid = int(r["id"])
+                    if eid in known or eid not in supersedes or eid in links:
+                        continue
+                    body_words = {
+                        w for w in re.findall(r"[a-z0-9]+", f"{r['context'] or ''} {r['detail'] or ''}".lower())
+                        if len(w) >= 3
+                    }
+                    if len(query_terms & body_words) < 2:
+                        continue
+                    injected.append(_clean({
+                        "id": eid,
+                        "at": r["at"],
+                        "kind": r["kind"],
+                        "source": r["source"],
+                        "actor": r["actor"],
+                        "context": r["context"],
+                        "snippet": _snippet_for(r["context"] or "", r["detail"] or "", query_text),
+                        "items": r["items"].split(",") if r["items"] else [],
+                        "supersedes": supersedes[eid],
+                    }))
+                    known.add(eid)
+                if injected:
+                    episodes_hits = injected + episodes_hits
+                    episodes_hits = episodes_hits[:lim]
 
     if scope in ("all", "documents") and vpath.exists():
         with contextlib.closing(sqlite3.connect(str(vpath), timeout=5.0, isolation_level=None)) as vc:
@@ -685,7 +972,83 @@ def search(
                     for r in rows
                 ]
 
-    return {"episodes": episodes_hits, "items": items_hits, "documents": doc_hits}
+    return {
+        "episodes": episodes_hits,
+        "superseded_episodes": superseded_episodes,
+        "items": items_hits,
+        "documents": doc_hits,
+    }
+
+
+ITEM_BODY_MAX_TOKENS = 70
+SOURCE_ITEM_WEIGHT = 0.15
+LOOP_TEXT_MAX_CHARS = 220
+PACKET_MARGIN_TOKENS = 24
+
+_WEEKDAY_ALIASES = {
+    "monday": "mon", "mon": "mon", "tuesday": "tue", "tue": "tue", "tues": "tue",
+    "wednesday": "wed", "wed": "wed", "thursday": "thu", "thu": "thu", "thur": "thu",
+    "friday": "fri", "fri": "fri", "saturday": "sat", "sat": "sat", "sunday": "sun", "sun": "sun",
+}
+
+
+def _names_file_or_code(query_text: str, opaque: list[str]) -> bool:
+    if opaque:
+        return True
+    if re.search(r"(?:^|\s)[\w./-]*[/\\][\w./-]+", query_text):
+        return True
+    if re.search(r"`[^`]+`", query_text):
+        return True
+    return bool(re.search(
+        r"[\w-]+\.(?:pdf|txt|md|docx?|xlsx?|csv|json|tex|py|sh|yaml|yml|toml)\b", query_text, re.I
+    ))
+
+
+def _normalized_terms(text: str) -> set[str]:
+    out: set[str] = set()
+    for word in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(word) < 2 or word in _STOPWORDS:
+            continue
+        if word in _WEEKDAY_ALIASES:
+            out.add(_WEEKDAY_ALIASES[word])
+        elif len(word) >= 6:
+            out.add(word[:5])
+        else:
+            out.add(word)
+    return out
+
+
+def _matching_loops(conn: sqlite3.Connection, query_text: str) -> list[dict[str, Any]]:
+    """Open loops whose text or item matches the query, best overlap and soonest first."""
+    qterms = _normalized_terms(query_text)
+    if not qterms:
+        return []
+    min_common = 2 if len(qterms) >= 2 else 1
+    scored: list[tuple[int, str, int, dict[str, Any]]] = []
+    for r in conn.execute("SELECT * FROM v_open_loops").fetchall():
+        body_terms = _normalized_terms(r["text"])
+        context_terms = (
+            body_terms
+            | _normalized_terms(r["item_title"] or "")
+            | _normalized_terms(r["counterparty"] or "")
+        )
+        common = qterms & context_terms
+        if len(common) < min_common:
+            continue
+        score = 2 * len(qterms & body_terms) + len(common)
+        if score <= 0:
+            continue
+        due = r["due_at"] or r["remind_at"] or "~"
+        scored.append((-score, due, int(r["id"]), _loop_out(r)))
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in scored[:4]]
+
+
+def _clip_loop(loop: dict[str, Any]) -> dict[str, Any]:
+    text = loop.get("text") or ""
+    if len(text) <= LOOP_TEXT_MAX_CHARS:
+        return loop
+    return {**loop, "text": text[:LOOP_TEXT_MAX_CHARS].rstrip() + " …", "clipped": True}
 
 
 def recall(
@@ -696,8 +1059,8 @@ def recall(
     *,
     vec_db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """What the vault knows about a question: matching items, their neighbours and open loops, episodes and
-    document passages, packed into about `budget` tokens."""
+    """What the vault knows about a question: matching items, their neighbours and open loops, newest episodes
+    and document passages, packed into about `budget` tokens."""
     if not query_text or not query_text.strip():
         raise ValueError("query must not be empty")
     budget = max(200, int(budget))
@@ -711,7 +1074,7 @@ def recall(
 
     with contextlib.closing(connect(target)) as conn:
         active_rows = conn.execute(
-            "SELECT id, kind, title, body FROM items WHERE status = 'active'"
+            "SELECT id, kind, title, body, compiled_through FROM items WHERE status = 'active'"
         ).fetchall()
 
         if vpath.exists():
@@ -764,7 +1127,7 @@ def recall(
                 LIMIT ?
                 """,
                 query_text,
-                (max(6, k),),
+                (max(12, 2 * k),),
             )
         ]
 
@@ -792,7 +1155,9 @@ def recall(
                 if eid not in ep_like_hits:
                     ep_like_hits.append(eid)
 
+        allow_source = _names_file_or_code(query_text, opaque)
         item_meta: dict[str, dict[str, Any]] = {}
+        compiled: dict[str, int] = {}
         ranked: list[tuple[float, str, dict[str, float]]] = []
         for r in active_rows:
             item_id = r["id"]
@@ -802,6 +1167,7 @@ def recall(
                 "title": r["title"],
                 "body": r["body"],
             }
+            compiled[item_id] = int(r["compiled_through"] or 0)
             v_sim = round(max(0.0, item_vec_scores.get(item_id, 0.0)) * 1.65, 4)
             slug_tokens = set(re.findall(r"[a-z0-9]+", item_id.lower())) | set(
                 re.findall(r"[a-z0-9]+", r["title"].lower())
@@ -810,6 +1176,8 @@ def recall(
             fts_boost = 0.8 if item_id in item_fts_hits else 0.0
             opaque_boost = 2.0 if item_id in item_like_hits else 0.0
             total = round(v_sim + exact + fts_boost + opaque_boost, 4)
+            if r["kind"] == "source" and not allow_source:
+                total = round(total * SOURCE_ITEM_WEIGHT, 4)
             ranked.append((total, item_id, {
                 "vec": v_sim, "exact": exact, "fts": fts_boost, "opaque": opaque_boost, "total": total,
             }))
@@ -839,11 +1207,7 @@ def recall(
                 iid = b["item_id"]
                 if iid in item_meta and iid not in top_set:
                     top_set.add(iid)
-                    top_items_full.append(
-                        {
-                            **item_meta[iid],
-                        }
-                    )
+                    top_items_full.append({**item_meta[iid]})
 
         attached_links: list[dict[str, Any]] = []
         attached_ids: set[str] = set()
@@ -870,11 +1234,12 @@ def recall(
 
         unfolded = {r["item_id"]: int(r["newer_episodes"]) for r in conn.execute(
             "SELECT item_id, newer_episodes FROM v_unfolded").fetchall()}
-        for it in top_items_full:
+        for it in top_items_full + attached_items_full:
             it.pop("score", None)
             it.pop("via", None)
             if unfolded.get(it["id"]):
-                it["newer_episodes"] = unfolded[it["id"]]  # the page is older than the ledger: read lens(id)
+                it["newer_episodes"] = unfolded[it["id"]]
+                it["stale"] = True  # the page is older than the ledger: newer_episodes win, lens(id) has the rest
 
         loops_by_item: dict[str, list[dict[str, Any]]] = {}
         loop_targets = top_set | set(neighbor_ids)
@@ -888,57 +1253,128 @@ def recall(
                 for key in {r["item_id"], r["counterparty_id"]} & loop_targets:
                     loops_by_item.setdefault(key, []).append(loop)
 
-        ep_cols = "e.id, e.at, e.kind, e.source, e.actor, e.address, e.context, e.detail, e.uri"
-        episodes_by_id: dict[int, dict[str, Any]] = {}
-        ordered_ep_ids: list[int] = []
-        if direct_ep_ids:
-            ph_ep = ",".join("?" for _ in direct_ep_ids)
-            by_id = {
-                int(r["id"]): _clean(dict(r))
-                for r in conn.execute(f"SELECT {ep_cols} FROM episodes e WHERE e.id IN ({ph_ep})",
-                                      tuple(direct_ep_ids)).fetchall()
-            }
-            for eid in direct_ep_ids:
-                if eid in by_id:
-                    episodes_by_id[eid] = by_id[eid]
-                    ordered_ep_ids.append(eid)
+        links = _detect_supersessions(conn)
+        supersedes = _supersedes_index(links)
+        ranked_candidates: list[tuple[int, int, int]] = []
+        seen_candidates: set[int] = set()
 
+        def consider(eid: int, tier: int) -> None:
+            def push(ep_id: int, prio: int) -> None:
+                if ep_id not in seen_candidates:
+                    seen_candidates.add(ep_id)
+                    ranked_candidates.append((prio, len(ranked_candidates), ep_id))
+
+            if eid in links:
+                for fresh_id in _fresh_supersessors(eid, links):
+                    push(fresh_id, 0)
+                return
+            push(eid, 1 if eid in supersedes else tier)
+
+        for eid in direct_ep_ids:
+            consider(eid, 2)
+        for it in top_items_full:
+            for r in conn.execute(
+                """
+                SELECT e.id FROM episodes e
+                JOIN episode_items ei ON ei.episode_id = e.id
+                WHERE ei.item_id = ? AND e.id > ? AND e.kind <> 'sleep'
+                ORDER BY e.id DESC LIMIT 4
+                """,
+                (it["id"], compiled.get(it["id"], 0)),
+            ).fetchall():
+                consider(int(r["id"]), 3)
         if top_set:
             ph_top = ",".join("?" for _ in top_set)
             for r in conn.execute(
                 f"""
-                SELECT DISTINCT {ep_cols}
+                SELECT DISTINCT e.id
                 FROM episodes e
                 JOIN episode_items ei ON ei.episode_id = e.id
-                WHERE ei.item_id IN ({ph_top})
+                WHERE ei.item_id IN ({ph_top}) AND e.kind <> 'sleep'
                 ORDER BY e.at DESC, e.id DESC
                 LIMIT ?
                 """,
                 (*tuple(top_set), max(3, k)),
             ).fetchall():
-                eid = int(r["id"])
-                if eid not in episodes_by_id:
-                    episodes_by_id[eid] = _clean(dict(r))
-                    ordered_ep_ids.append(eid)
+                consider(int(r["id"]), 4)
+        ordered_candidates = [eid for _, _, eid in sorted(ranked_candidates)]
 
-        episodes_full = [episodes_by_id[eid] for eid in ordered_ep_ids]
+        ep_cols = "e.id, e.at, e.kind, e.source, e.actor, e.address, e.context, e.detail, e.uri"
+        episodes_full: list[dict[str, Any]] = []
+        if ordered_candidates:
+            ph_ep = ",".join("?" for _ in ordered_candidates)
+            by_id = {
+                int(r["id"]): _clean(dict(r))
+                for r in conn.execute(
+                    f"SELECT {ep_cols} FROM episodes e WHERE e.id IN ({ph_ep})", tuple(ordered_candidates)
+                ).fetchall()
+            }
+            for eid in ordered_candidates:
+                if eid not in by_id:
+                    continue
+                ep = by_id[eid]
+                if eid in supersedes:
+                    ep["supersedes"] = supersedes[eid]
+                episodes_full.append(ep)
+
+        matching_loops = _matching_loops(conn, query_text)
 
     packet: dict[str, Any] = {"items": [], "attached_items": [], "links": [], "open_loops": [], "episodes": [],
                               "documents": []}
     used = _estimate_tokens(packet)
     # Documents are filled last; when a passage is relevant, everything before them leaves DOC_BUDGET_SHARE of the
-    # budget free. An item too long for what is left is cut, not dropped, so the best match always shows.
-    own = budget - int(budget * DOC_BUDGET_SHARE) if doc_hits else budget
-    for n, item in enumerate(top_items_full):
+    # budget free. Item pages are capped and stale pages omitted (newer episodes win), so the ledger always has room.
+    cap = budget - PACKET_MARGIN_TOKENS
+    own = max(60, cap - int(budget * DOC_BUDGET_SHARE)) if doc_hits else cap
+    item_limit = max(k, 2)
+
+    def packet_item(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("newer_episodes"):
+            return {key: value for key, value in item.items() if key != "body"} | {"page_omitted": True}
+        return _fit_body(item, ITEM_BODY_MAX_TOKENS)
+
+    for n, item in enumerate(top_items_full[:item_limit]):
+        item = packet_item(item)
         cost = _estimate_tokens(item)
         if used + cost > own:
             if n:
                 continue
-            item = _fit_body(item, own - used)
+            item = _fit_body(item, max(60, own - used))
             cost = _estimate_tokens(item)
         packet["items"].append(item)
         used += cost
+    seen_loops: set[int] = set()
+    item_loop_order = [it["id"] for it in packet["items"]]
+    item_loop_order += [it["id"] for it in top_items_full[:item_limit] if it["id"] not in item_loop_order]
+    item_loop_order += [it["id"] for it in attached_items_full]
+    for loop in matching_loops + [lp for iid in item_loop_order for lp in loops_by_item.get(iid, [])]:
+        loop = _clip_loop(loop)
+        cost = _estimate_tokens(loop)
+        if loop["id"] not in seen_loops and used + cost <= own:
+            packet["open_loops"].append(loop)
+            seen_loops.add(loop["id"])
+            used += cost
+        if len(packet["open_loops"]) >= 5:
+            break
+    for ep in episodes_full:
+        if len(packet["episodes"]) >= 8:
+            break
+        cost = _estimate_tokens(ep)
+        if used + cost > own:
+            room = own - used
+            if room < 60:
+                continue
+            detail = ep.get("detail") or ""
+            while len(detail) > 180 and _estimate_tokens({**ep, "detail": detail}) > room:
+                detail = detail[: max(180, int(len(detail) * 0.8))]
+            if detail != (ep.get("detail") or ""):
+                ep = {**ep, "detail": detail.rstrip() + " …", "clipped": True}
+            cost = _estimate_tokens(ep)
+        if used + cost <= own:
+            packet["episodes"].append(ep)
+            used += cost
     for item in attached_items_full:
+        item = packet_item(item)
         cost = _estimate_tokens(item)
         if used + cost <= own:
             packet["attached_items"].append(item)
@@ -950,23 +1386,10 @@ def recall(
             if used + cost <= own:
                 packet["links"].append(link)
                 used += cost
-    seen_loops: set[int] = set()
-    for iid in [it["id"] for it in packet["items"]] + [it["id"] for it in packet["attached_items"]]:
-        for loop in loops_by_item.get(iid, []):
-            cost = _estimate_tokens(loop)
-            if loop["id"] not in seen_loops and used + cost <= own:
-                packet["open_loops"].append(loop)
-                seen_loops.add(loop["id"])
-                used += cost
-    for ep in episodes_full:
-        cost = _estimate_tokens(ep)
-        if used + cost <= own:
-            packet["episodes"].append(ep)
-            used += cost
     for doc in doc_hits:
         cost = _estimate_tokens(doc)
-        if used + cost > budget:
-            doc = _fit_passage(doc, budget - used)
+        if used + cost > cap:
+            doc = _fit_passage(doc, cap - used)
             if doc is None:
                 continue
             cost = _estimate_tokens(doc)
