@@ -603,6 +603,11 @@ _OUTCOME_RE = re.compile(
     r"\bdecided not to\b|\bAndrii dropped\b",
     re.I,
 )
+_STALE_STATE_RE = re.compile(
+    r"\b(?:open question|opened|score|scores|enquir\w*|outreach|waiting|due|blocked|staged|prepared|proposal|"
+    r"pending|overdue|requested|draft)\b",
+    re.I,
+)
 
 
 def _supersession_tokens(text: str) -> set[str]:
@@ -697,9 +702,9 @@ def _detect_supersessions(conn: sqlite3.Connection) -> dict[int, list[int]]:
             else:
                 if score >= 55 and jaccard >= 0.10 and len(common) >= 5:
                     ok = any(len(common & window) >= 2 for window in windows)
-                if not ok:
+                if not ok and _STALE_STATE_RE.search(text[old]):
                     ok = any(
-                        sum(1 for word in (common & window) if df.get(word, 0) <= 30) >= 2
+                        sum(1 for word in (common & window) if df.get(word, 0) <= 8) >= 2
                         for window in windows
                     )
                 if not ok and context[old].startswith("Answer to open question"):
